@@ -1,4 +1,4 @@
-import json, sqlite3, os, numpy as np
+import json, sqlite3, os, numpy as np, re
 from dotenv import load_dotenv
 from foundry_local_sdk import Configuration, FoundryLocalManager
 import PyPDF2
@@ -83,15 +83,49 @@ def ingest_cves(conn, embed_client):
     print(f"CVE ingestion tamamlandı.")
 
 # ── PDF işleme ───────────────────────────────────────────────────
-def chunk_text(text, chunk_size=150, overlap=30):
-    """Metni overlap'li parçalara böler. (Daha hızlı okuma için küçültüldü)"""
-    words  = text.split()
+def smart_chunk_text(text, max_words=150, overlap_words=30):
+    """
+    Metni cümle bazında gruplayarak böler. Cümleleri ortadan kesmemeye çalışır.
+    Eğer bir cümle çok uzun değilse bütünlüğünü korur.
+    """
+    sentences = re.split(r'(?<=[.!?])\s+', text.replace('\n', ' '))
+    
     chunks = []
-    start  = 0
-    while start < len(words):
-        end = start + chunk_size
-        chunks.append(" ".join(words[start:end]))
-        start += chunk_size - overlap
+    current_chunk_sentences = []
+    current_word_count = 0
+    
+    for sentence in sentences:
+        sentence = sentence.strip()
+        if not sentence:
+            continue
+            
+        words = sentence.split()
+        word_count = len(words)
+        
+        if current_word_count + word_count <= max_words:
+            current_chunk_sentences.append(sentence)
+            current_word_count += word_count
+        else:
+            if current_chunk_sentences:
+                chunks.append(" ".join(current_chunk_sentences))
+            
+            # overlap mantığı: son birkaç cümleyi sakla
+            overlap_sentences = []
+            overlap_count = 0
+            for s in reversed(current_chunk_sentences):
+                s_words = len(s.split())
+                if overlap_count + s_words <= overlap_words:
+                    overlap_sentences.insert(0, s)
+                    overlap_count += s_words
+                else:
+                    break
+                    
+            current_chunk_sentences = overlap_sentences + [sentence]
+            current_word_count = sum(len(s.split()) for s in current_chunk_sentences)
+
+    if current_chunk_sentences:
+        chunks.append(" ".join(current_chunk_sentences))
+        
     return chunks
 
 def ingest_pdfs(conn, embed_client):
@@ -115,7 +149,7 @@ def ingest_pdfs(conn, embed_client):
             for page in reader.pages:
                 full_text += page.extract_text() + "\n"
 
-        chunks = chunk_text(full_text, chunk_size=150, overlap=30)
+        chunks = smart_chunk_text(full_text, max_words=150, overlap_words=30)
         print(f"  {len(chunks)} chunk oluşturuldu.")
 
         for i, chunk in enumerate(chunks):

@@ -1,4 +1,4 @@
-import json, sqlite3, os, numpy as np
+import json, sqlite3, os, numpy as np, re
 from dotenv import load_dotenv
 from foundry_local_sdk import Configuration, FoundryLocalManager
 import streamlit as st
@@ -34,16 +34,21 @@ def get_manager_and_clients():
 
 @st.cache_data(show_spinner=False)
 def load_all_embeddings():
-    """Tüm veritabanını başlangıçta RAM'e yükle."""
+    """Tüm veritabanını başlangıçta RAM'e yükle ve hızlı arama için normalize et."""
     conn = sqlite3.connect(DB_PATH)
     rows = conn.execute(
         "SELECT source, source_id, severity, chunk_text, embedding FROM chunks"
     ).fetchall()
     conn.close()
-    return [
-        (r[0], r[1], r[2], r[3], json.loads(r[4]))
-        for r in rows
-    ]
+    
+    results = []
+    for r in rows:
+        emb = np.array(json.loads(r[4]))
+        norm = np.linalg.norm(emb)
+        if norm > 0:
+            emb = emb / norm
+        results.append((r[0], r[1], r[2], r[3], emb))
+    return results
 
 def cosine_similarity(a, b):
     a, b = np.array(a), np.array(b)
@@ -54,16 +59,19 @@ def get_top_chunks(query: str, top_k: int = TOP_K):
     
     vector_result = embed_client.generate_embedding(query)
     query_emb = np.array(vector_result.data[0].embedding)
+    
+    # Gelen sorguyu normalize et
+    q_norm = np.linalg.norm(query_emb)
+    if q_norm > 0:
+        query_emb = query_emb / q_norm
 
     rows = load_all_embeddings()
     if not rows:
         return []
 
-    # Matris işlemleri (Claude'un önerdiği hızlandırma)
+    # Matris zaten normalize edildiği için sadece dot product (Çok daha hızlı)
     chunk_matrix = np.array([r[4] for r in rows])
-    
-    norms = np.linalg.norm(chunk_matrix, axis=1) * np.linalg.norm(query_emb)
-    scores = np.dot(chunk_matrix, query_emb) / (norms + 1e-10)
+    scores = np.dot(chunk_matrix, query_emb)
 
     top_idx = np.argsort(scores)[::-1][:top_k]
 
@@ -74,14 +82,49 @@ def get_top_chunks(query: str, top_k: int = TOP_K):
 
     return results
 
-def chunk_text(text, chunk_size=150, overlap=30):
-    words  = text.split()
+def smart_chunk_text(text, max_words=150, overlap_words=30):
+    """
+    Metni cümle bazında gruplayarak böler. Cümleleri ortadan kesmemeye çalışır.
+    Eğer bir cümle çok uzun değilse bütünlüğünü korur.
+    """
+    sentences = re.split(r'(?<=[.!?])\s+', text.replace('\n', ' '))
+    
     chunks = []
-    start  = 0
-    while start < len(words):
-        end = start + chunk_size
-        chunks.append(" ".join(words[start:end]))
-        start += chunk_size - overlap
+    current_chunk_sentences = []
+    current_word_count = 0
+    
+    for sentence in sentences:
+        sentence = sentence.strip()
+        if not sentence:
+            continue
+            
+        words = sentence.split()
+        word_count = len(words)
+        
+        if current_word_count + word_count <= max_words:
+            current_chunk_sentences.append(sentence)
+            current_word_count += word_count
+        else:
+            if current_chunk_sentences:
+                chunks.append(" ".join(current_chunk_sentences))
+            
+            # overlap mantığı: son birkaç cümleyi sakla
+            overlap_sentences = []
+            overlap_count = 0
+            for s in reversed(current_chunk_sentences):
+                s_words = len(s.split())
+                if overlap_count + s_words <= overlap_words:
+                    overlap_sentences.insert(0, s)
+                    overlap_count += s_words
+                else:
+                    break
+                    
+            current_chunk_sentences = overlap_sentences + [sentence]
+            current_word_count = sum(len(s.split()) for s in current_chunk_sentences)
+
+    if current_chunk_sentences:
+        chunks.append(" ".join(current_chunk_sentences))
+        
     return chunks
 
 def ingest_single_pdf(pdf_path: str):
@@ -97,7 +140,7 @@ def ingest_single_pdf(pdf_path: str):
             full_text += page.extract_text() + "\n"
             
     # Chunking
-    chunks = chunk_text(full_text, chunk_size=150, overlap=30)
+    chunks = smart_chunk_text(full_text, max_words=150, overlap_words=30)
     pdf_file = os.path.basename(pdf_path)
     
     # Embedding and Inserting
@@ -122,7 +165,14 @@ def answer_query(question: str, chat_history: list = None) -> dict:
     Soru alır, ilgili chunk'ları bulur, LLM'e sorar.
     """
     _, chat_client, _ = get_manager_and_clients()
-    top_chunks = get_top_chunks(question)
+    # Sohbet geçmişi varsa, bağlamı kaybetmemek için son asistan cevabını aramaya dahil et (Query Expansion)
+    search_query = question
+    if chat_history and len(chat_history) > 0:
+        last_msg = chat_history[-1]["content"]
+        # Arama sorgusunu zenginleştir (örn: "bu teknikleri açıkla" -> "Önceki cevap + bu teknikleri açıkla")
+        search_query = f"{last_msg} {question}"
+        
+    top_chunks = get_top_chunks(search_query)
 
     if not top_chunks:
         return {
@@ -171,9 +221,9 @@ Lütfen bağlamdaki bilgilere dayanarak detaylı bir Türkçe yanıt ver."""
     if hasattr(chat_client.settings, "top_p"):
         chat_client.settings.top_p = 0.95
     if hasattr(chat_client.settings, "frequency_penalty"):
-        chat_client.settings.frequency_penalty = 1.0  # Aynı kelimeyi tekrar etmeyi kesin engeller
+        chat_client.settings.frequency_penalty = 0.0
     if hasattr(chat_client.settings, "presence_penalty"):
-        chat_client.settings.presence_penalty = 1.0
+        chat_client.settings.presence_penalty = 0.0
         
     try:
         response_obj = chat_client.complete_chat(messages)
