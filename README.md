@@ -16,6 +16,12 @@ Microsoft Yaz Stajı "Azure Foundry Local LLM" projesi kapsamında geliştirilme
 
 *(Not: Projede LangChain veya ChromaDB yerine tamamen Foundry Local SDK ve yerel SQLite entegrasyonu kullanılmıştır.)*
 
+## Öne Çıkan Gelişmiş Özellikler
+
+1. **Conversational RAG (Sohbet Belleği):** Kullanıcının soruları (örn: "bu teknikleri açıkla") önceki sohbet bağlamıyla otomatik olarak genişletilerek vektör veritabanında aranır. Bu sayede model bağlamı kaybetmez ve ardışık sorulara mantıklı yanıtlar verir.
+2. **Akıllı Metin Parçalama (Smart Chunking):** PDF'ler klasik yöntemlerle kelime sayısına göre körü körüne bölünmez. Python `re` kütüphanesiyle cümle bütünlükleri (nokta, soru işareti vb.) korunarak anlam kayıpları önlenir.
+3. **Vektör Arama Optimizasyonu:** SQLite'tan alınan tüm vektörler başlangıçta normalize edilip RAM'de önbelleklenir. Arama sırasında yorucu "norm" hesaplamaları yerine yalnızca basit bir İç Çarpım (Dot Product) yapılarak devasa boyutlardaki veritabanlarında bile mili-saniyelik yanıt süreleri elde edilir.
+
 ## Proje Yapısı
 
 ```
