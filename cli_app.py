@@ -1,3 +1,10 @@
+import logging
+import warnings
+
+# Streamlit'in arayüz dışında (CLI'da) çalışırken verdiği gereksiz uyarıları gizle
+logging.getLogger("streamlit").setLevel(logging.ERROR)
+warnings.filterwarnings("ignore")
+
 from src.rag_core import answer_query
 
 def main():

@@ -189,15 +189,14 @@ def answer_query(question: str, chat_history: list = None) -> dict:
 
     context = "\n\n---\n\n".join(context_parts)
 
-    system_prompt = """Sen deneyimli bir siber güvenlik analistisin.
-Görevin: Aşağıdaki bağlam belgelerine dayanarak soruları TÜRKÇE, net ve detaylı yanıtlamak.
+    system_prompt = """Sen siber güvenlik asistanısın. Görevin, verilen bağlam belgelerine dayanarak soruları TÜRKÇE yanıtlamaktır.
 
-Kurallar:
-- YALNIZCA verilen bağlam bilgisini kullan
-- Bağlamda bilgi varsa mutlaka detaylı açıkla, "daha fazla bilgi gerekiyor" deme
-- Teknik terimleri Türkçe açıkla
-- Cevabın sonunda hangi kaynaktan bilgi aldığını belirt
-- Bağlamda gerçekten bilgi yoksa "Bu konuda veritabanımda bilgi bulunmuyor." de"""
+Önemli Kurallar:
+- Sadece verilen bağlam bilgisini kullan.
+- İngilizce teknik terimleri (Zero-Day, Payload, Compromised, Vulnerability, Exploit, Phishing, Malware vb.) ASLA kelime kelime Türkçeye çevirmeye çalışma, teknik terimleri orijinal İngilizce haliyle bırak.
+- Cümleleri kurarken sürekli aynı kelimeleri tekrar etmekten kaçın.
+- Anlamsız çeviriler yapma ('malicious' için 'zararlı', 'compromised' için 'ele geçirilmiş' kullan).
+- Eğer aranan bilgi bağlamda yoksa uydurma, bilgi bulunmadığını söyle."""
 
     user_prompt = f"""Bağlam belgeler:
 {context}
@@ -217,13 +216,9 @@ Lütfen bağlamdaki bilgilere dayanarak detaylı bir Türkçe yanıt ver."""
 
     # Doğru Foundry Local API kullanımı
     chat_client.settings.max_tokens = 600
-    chat_client.settings.temperature = 0.7  
+    chat_client.settings.temperature = 0.3
     if hasattr(chat_client.settings, "top_p"):
         chat_client.settings.top_p = 0.95
-    if hasattr(chat_client.settings, "frequency_penalty"):
-        chat_client.settings.frequency_penalty = 0.0
-    if hasattr(chat_client.settings, "presence_penalty"):
-        chat_client.settings.presence_penalty = 0.0
         
     try:
         response_obj = chat_client.complete_chat(messages)
