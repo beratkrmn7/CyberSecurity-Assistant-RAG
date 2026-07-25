@@ -11,6 +11,10 @@ def show_scores(query):
     MIN_SCORE eşiğini kalibre etmek için: alakalı ve alakasız sorular sorup
     skorların nerede ayrıştığına bakılır.
     """
+    if not query:
+        print("  kullanım: /skor <soru>")
+        return
+
     chunks = get_top_chunks(query, top_k=5)
     if not chunks:
         print("  (veritabanı boş)")

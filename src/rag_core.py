@@ -9,7 +9,9 @@ içinde tutulduğu için bu önbellek Streamlit'in her rerun'ında da korunur.
 
 import json
 import os
+import re
 import sqlite3
+from collections import Counter
 
 import numpy as np
 from dotenv import load_dotenv
@@ -25,8 +27,22 @@ EMBED_MODEL = os.getenv("EMBED_MODEL", "qwen3-embedding-0.6b")
 APP_NAME = os.getenv("APP_NAME", "cybersec-rag-assistant")
 TOP_K = int(os.getenv("TOP_K", 3))
 
-MAX_TOKENS = int(os.getenv("MAX_TOKENS", 600))
+# Ölçümle seçildi (bkz. README "Değerlendirme"): 600 token + TOP_K=2 ile 3
+# soruda 3'ünde model kendini tekrar eden bir döngüye girdi; 400 token + TOP_K=3
+# ile bu 3'te 1'e indi. Daha fazla bağlam + daha az üretim payı = daha az döngü.
+MAX_TOKENS = int(os.getenv("MAX_TOKENS", 400))
 TEMPERATURE = float(os.getenv("TEMPERATURE", 0.3))
+
+def _optional_float(name):
+    """Boş bırakılan ortam değişkenini None olarak döndürür (modele gönderilmez)."""
+    raw = os.getenv(name, "").strip()
+    return float(raw) if raw else None
+
+
+# Tekrar cezaları ölçümlerde tutarlı bir kazanç vermedi (0.6/0.3 bir örnekte
+# durumu belirgin şekilde kötüleştirdi), bu yüzden varsayılan olarak kapalı.
+FREQUENCY_PENALTY = _optional_float("FREQUENCY_PENALTY")
+PRESENCE_PENALTY = _optional_float("PRESENCE_PENALTY")
 
 # Bir chunk'ın "ilgili" sayılması için gereken en düşük kosinüs benzerliği.
 # 14 soruluk bir probe setiyle ölçüldü (bkz. README "Değerlendirme"):
@@ -246,6 +262,42 @@ SYSTEM_PROMPT = """Sen siber güvenlik asistanısın. Görevin, verilen bağlam 
 - Eğer aranan bilgi bağlamda yoksa uydurma, bilgi bulunmadığını söyle."""
 
 
+def trim_repetition(text, signature_words=6):
+    """Model kendini tekrar etmeye başladığı noktadan itibaren cevabı kırpar.
+
+    1.5B model, İngilizce bağlamdan Türkçe cevap üretirken zaman zaman aynı
+    cümleyi token limiti dolana kadar tekrarlıyor. MAX_TOKENS ve TOP_K ayarları
+    bunun sıklığını azalttı ama tamamen bitirmedi (bkz. README). Burada
+    kullanıcıya ulaşan semptomu kesiyoruz: her cümlenin ilk `signature_words`
+    kelimesi imza olarak alınır, aynı imza ikinci kez görüldüğünde cevap o
+    noktada bitirilir.
+    """
+    if not text:
+        return text
+
+    sentences = re.split(r"(?<=[.!?])\s+", text.strip())
+    if len(sentences) < 3:
+        return text
+
+    seen = Counter()
+    kept = []
+    truncated = False
+    for sentence in sentences:
+        words = re.findall(r"\w+", sentence.lower())
+        signature = " ".join(words[:signature_words])
+        if signature:
+            seen[signature] += 1
+            if seen[signature] > 1:
+                truncated = True
+                break
+        kept.append(sentence)
+
+    if not truncated or not kept:
+        return text
+
+    return " ".join(kept).rstrip() + "\n\n_(Cevap, model kendini tekrar etmeye başladığı için kısaltıldı.)_"
+
+
 def _build_context(top_chunks):
     """Chunk listesinden prompt bağlamı ve kaynak listesi üretir."""
     context_parts = []
@@ -339,11 +391,15 @@ Lütfen bağlamdaki bilgilere dayanarak detaylı bir Türkçe yanıt ver."""
     chat_client.settings.temperature = TEMPERATURE
     if hasattr(chat_client.settings, "top_p"):
         chat_client.settings.top_p = 0.95
+    if hasattr(chat_client.settings, "frequency_penalty"):
+        chat_client.settings.frequency_penalty = FREQUENCY_PENALTY
+    if hasattr(chat_client.settings, "presence_penalty"):
+        chat_client.settings.presence_penalty = PRESENCE_PENALTY
 
     try:
         response = chat_client.complete_chat(messages)
         if getattr(response, "choices", None):
-            answer = response.choices[0].message.content or "Cevap üretilemedi."
+            answer = trim_repetition(response.choices[0].message.content or "") or "Cevap üretilemedi."
         else:
             answer = "Cevap üretilemedi."
     except Exception as e:

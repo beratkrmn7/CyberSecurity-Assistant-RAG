@@ -115,7 +115,7 @@ if query:
         st.write(query)
 
     with st.chat_message("assistant"):
-        with st.spinner("Model yanıt üretiyor... (donanıma bağlı olarak 30-50 sn sürebilir)"):
+        with st.spinner("Model yanıt üretiyor... (CPU üzerinde tipik olarak 10-30 sn)"):
             result = answer_query(
                 query,
                 chat_history=st.session_state.messages[:-1],
