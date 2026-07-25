@@ -4,11 +4,12 @@ import streamlit as st
 
 from src.rag_core import (
     ModelNotReadyError,
-    answer_query,
     get_available_severities,
     get_available_sources,
     get_manager_and_clients,
     ingest_single_pdf,
+    prepare_query,
+    stream_completion,
 )
 
 st.set_page_config(
@@ -115,21 +116,30 @@ if query:
         st.write(query)
 
     with st.chat_message("assistant"):
-        with st.spinner("Model yanıt üretiyor... (CPU üzerinde tipik olarak 10-30 sn)"):
-            result = answer_query(
+        with st.spinner("İlgili kayıtlar aranıyor..."):
+            prepared = prepare_query(
                 query,
                 chat_history=st.session_state.messages[:-1],
                 severities=selected_severities,
                 sources=selected_sources,
+                previous_chunks=st.session_state.get("last_chunks"),
             )
 
-        st.write(result["answer"])
+        if prepared["ready"]:
+            # Takip sorusu eşiğin altına düşerse bu turun chunk'larına dönebilmek için sakla
+            st.session_state["last_chunks"] = prepared["chunks"]
+            # Cevabı token token yaz: ilk kelimeler ~6 sn'de görünür, tamamını
+            # beklemek ~20 sn sürüyor. st.write_stream birleştirilmiş metni döndürür.
+            answer = st.write_stream(stream_completion(prepared["messages"]))
+        else:
+            answer = prepared["answer"]
+            st.write(answer)
 
-        if show_sources and result["sources"]:
+        if show_sources and prepared["sources"]:
             st.markdown("---")
             st.caption("📎 Kullanılan kaynaklar:")
-            for src in result["sources"]:
+            for src in prepared["sources"]:
                 sev = f" | Severity: `{src['severity']}`" if src["severity"] else ""
                 st.caption(f"• **{src['source']}** — {src['id']}{sev} (skor: {src['score']})")
 
-    st.session_state.messages.append({"role": "assistant", "content": result["answer"]})
+    st.session_state.messages.append({"role": "assistant", "content": answer})

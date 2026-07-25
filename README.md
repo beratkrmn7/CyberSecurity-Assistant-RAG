@@ -106,14 +106,44 @@ python cli_app.py        # terminal
    çağrılmaz**, "bilgi bulunamadı" cevabı döner.
 4. **Generation** — Seçilen parçalar kaynak etiketleriyle prompt'a eklenir; system prompt
    modele yalnızca bağlamı kullanmasını ve bilmediğinde bunu söylemesini talimatlar.
-5. **Kaynak gösterimi** — Her cevabın altında kullanılan kaynak, chunk id, severity ve
+   Cevap **akış (streaming) halinde** yazılır: kullanıcı ilk kelimeleri ~6 saniyede görür,
+   tamamını beklemek ~20 saniye sürer.
+5. **Tekrar denetimi** — `RepetitionGuard` akış sırasında cümle imzalarını izler; model
+   kendini tekrar etmeye başlarsa üretim orada kesilir.
+6. **Kaynak gösterimi** — Her cevabın altında kullanılan kaynak, chunk id, severity ve
    benzerlik skoru listelenir.
 
 ### Sohbet belleği
 
 Takip soruları ("bu teknikleri açıkla") için arama sorgusu, önceki **kullanıcı sorusunun**
 ilk 40 kelimesiyle zenginleştirilir. Önceki *asistan cevabını* eklemek konuyu taşır ama
-600 token'a kadar uzayabildiği için sorgu vektörünü seyreltip retrieval'i bozuyordu.
+yüzlerce token uzunlukta olabildiği için sorgu vektörünü seyreltip retrieval'i bozuyordu.
+
+Genişletme **koşullu** yapılır: yalnızca soru bir zamirle önceki bağlama yaslanıyorsa
+(`needs_context()` — "bu", "bunları", "o", "peki" ...). Konusunu kendi belirten sorular
+olduğu gibi aranır, yoksa konu değişimlerinde önceki konu araya karışır.
+
+Karar Türkçe karakterlerden bağımsız verilir: "bunları", "bunlari" ve "BUNLARI" aynı
+şekilde tanınır.
+
+Önce daha "akıllı" bir yaklaşım denendi — iki sorguyu da çalıştırıp yüksek skoru seçmek —
+ve ölçümle **yanlış** olduğu görüldü. Farklı sorguların skorları kıyaslanabilir değil:
+
+| Sorgu | En iyi skor | Dönen kaynak |
+|---|---|---|
+| "Apache zafiyetleri neler?" | 0.368 | CVE kayıtları |
+| Lazarus sorusu + "Apache zafiyetleri neler?" | 0.560 | **Lazarus raporu** |
+
+Yüksek skoru seçmek, Apache sorusunu Lazarus içeriğiyle cevaplamak olurdu. Skor
+"tutarlı bir kümeye ne kadar benziyorum" ölçer, "kullanıcının sorusuna ne kadar
+uygunum" değil.
+
+**Önceki chunk'lara dönüş.** Genişletilmiş sorgu seyreltildiği için skoru eşiğin altına
+düşebiliyor: ölçülen vaka — 0.441 alan Apache sorusuna "bunlari detaylandir" eklenince
+skor 0.382'ye iniyor ve meşru bir takip sorusu reddediliyordu. Oysa "bunları detaylandır"
+zaten önceki turda gösterilen kayıtları kastediyor. Bu yüzden takip sorusu eşiği
+geçemezse önceki turun chunk'ları kullanılıyor. Bu geri dönüş yalnızca zamir içeren
+sorularda devreye girer — konusunu kendi belirten alakasız bir soru yine reddedilir.
 
 ### Metadata filtreleri
 
@@ -156,6 +186,20 @@ Bu yüzden eşik tek savunma hattı değil: geçen ama alakasız bağlamlarda sy
 sorgu uzunluğuna göre normalize etmek veya bir reranker eklemek olurdu; mevcut ölçekte
 yapılmadı.
 
+Ters yönde de hata var: **alakalı bir soru ifadesi yüzünden reddedilebiliyor.** CVE
+metinleri İngilizce, sorular Türkçe olduğu için aynı sorunun farklı ifadeleri çok farklı
+skor alıyor:
+
+| Sorgu | En iyi skor | Sonuç |
+|---|---|---|
+| "Apache zafiyetleri neler?" | 0.368 | **reddedilir** |
+| "Apache'yi etkileyen kritik zafiyetler neler?" | 0.441 | geçer |
+| "Apache'yi etkileyen güvenlik açıkları" | 0.588 | geçer |
+
+Üçü de aynı şeyi soruyor. Bu, çapraz-dilli (Türkçe sorgu → İngilizce doküman) retrieval'in
+zayıflığı; sorguyu İngilizceye çevirip aramak veya çok dilli bir reranker eklemek gerçek
+çözüm olurdu.
+
 Veritabanı değiştiğinde yeniden kalibre etmek için:
 
 ```
@@ -181,25 +225,52 @@ Daha fazla bağlam + daha az üretim payı döngü sıklığını düşürdü am
 bir örnekte durumu belirgin şekilde kötüleştirdi), bu yüzden varsayılan olarak kapalı —
 `.env` üzerinden açılabilir.
 
-Kalan vakalar için `trim_repetition()` bir güvenlik ağı olarak çalışıyor: her cümlenin
-ilk 6 kelimesi imza olarak alınır, aynı imza ikinci kez göründüğünde cevap orada
-bitirilir ve kısaltıldığı belirtilir. Bu, kök nedeni değil kullanıcıya ulaşan semptomu
-çözer; kök çözüm daha büyük bir model.
+Kalan vakalar için `RepetitionGuard` güvenlik ağı olarak çalışıyor: her cümlenin ilk 6
+kelimesi imza olarak alınır, aynı imza ikinci kez göründüğünde üretim orada kesilir ve
+cevabın kısaltıldığı belirtilir. Akış (streaming) sırasında çalıştığı için kalan
+token'lar hiç beklenmez — çıktı temizlenirken süre de kısalır.
+
+Gerçek model çıktısı üzerinde doğrulandı: bilinen kötü vaka 1332 → 866 karaktere indi ve
+en kötü 3-gram tekrarı 7 → 4 oldu; sağlıklı iki cevap ise byte düzeyinde değişmedi
+(aşırı kırpma yok). Bu, kök nedeni değil kullanıcıya ulaşan semptomu çözer; kök çözüm
+daha büyük bir model.
 
 ### Yanıt süresi
 
-Ölçümler bu makinede (CPU, GPU yok) yapıldı:
+Test donanımı: Intel Core i7-12700H (14 çekirdek / 20 iş parçacığı), 15.7 GB RAM,
+ayrık GPU yok (Intel Iris Xe tümleşik).
+
+**Foundry Local kataloğundaki tüm modeller bu makinede `CPUExecutionProvider` olarak
+listeleniyor** — `qwen2.5-1.5b` dahil hiçbir modelin GPU/NPU varyantı yok. Yani donanım
+hızlandırma bir seçenek değil; süreyi kısaltmanın tek yolu daha az token üretmek, daha
+kısa prompt vermek veya daha küçük bir model seçmek.
+
+Ölçülen değerler (764 token'lık prompt, 3 chunk bağlam):
 
 | Aşama | Süre |
 |---|---|
 | Model yükleme (ilk soru, bir kez) | ~60-120 sn |
 | Embedding + vektör arama | < 1 sn |
-| Cevap üretimi (`MAX_TOKENS=400`) | ~10-30 sn |
+| Prompt okuma (prefill, 764 token) | ~5.8 sn (sabit maliyet) |
+| Token üretimi (decode) | ~32 token/sn |
+| **İlk token (streaming ile)** | **~7.4 sn** |
+| Tam cevap, `MAX_TOKENS=400` | ~18-20 sn |
+| Tam cevap, `MAX_TOKENS=200` | ~12 sn |
 | Eşiğin altındaki sorular | < 1 sn (LLM atlanır) |
 
-Proje planındaki hedef soru başına 1-3 saniyeydi; CPU üzerinde 1.5B parametreli bir
-modelle bu hedefe ulaşılamıyor. Süreyi kısaltan seçenekler: `MAX_TOKENS` düşürmek,
-`TOP_K` azaltmak, daha küçük bir model kullanmak veya GPU/NPU varyantına geçmek.
+Sürenin dağılımı aritmetik: sabit ~5.8 sn prefill + üretilen token sayısı ÷ 32. 400
+token istersen 12.4 sn'lik üretim payı kaçınılmaz.
+
+**Bu yüzden cevaplar streaming ile yazılıyor.** Kullanıcı ilk kelimeleri ~7 saniyede
+görüp okumaya başlar; tüm cevabı beklemek ~20 saniye sürüyor. Toplam iş aynı ama
+algılanan bekleme ~3 kat azalıyor. Ayrıca `RepetitionGuard` akış sırasında çalıştığı
+için döngüye giren cevaplarda kalan token'lar hiç beklenmez.
+
+Proje planındaki hedef soru başına 1-3 saniyeydi. CPU üzerinde 1.5B parametreli bir
+modelle bu hedef ulaşılabilir değil; ilk token süresi (~7 sn) ulaşılan en yakın nokta.
+Daha hızlısı için katalogdaki küçük modeller (`qwen3-0.6b` 593 MB, `qwen2.5-0.5b`
+822 MB, `qwen3.5-0.8b` 904 MB) denenebilir — ancak Türkçe üretim kalitesi zaten en zayıf
+halka olduğu için bu bir hız/kalite takası.
 
 ## Bilinen sınırlamalar
 
@@ -210,6 +281,9 @@ modelle bu hedefe ulaşılamıyor. Süreyi kısaltan seçenekler: `MAX_TOKENS` d
   çalışmaz. Filtreleme yalnızca kategorik (severity, kaynak) düzeyde.
 - **Eşik kısa sorgularda zayıf**: alakasız ama kısa bir sorgu `MIN_SCORE`'u geçebilir
   (bkz. Değerlendirme). Bu durumda doğru davranış system prompt'a kalıyor.
+- **Çapraz-dilli retrieval zayıf**: sorular Türkçe, CVE metinleri İngilizce. Aynı sorunun
+  farklı ifadeleri 0.368 ile 0.588 arasında skor alabiliyor, yani alakalı bir soru
+  ifadesi yüzünden reddedilebiliyor. Soruyu yeniden ifade etmek çoğu zaman çözüyor.
 - **Türkçe üretim kalitesi**: 1.5B parametreli model İngilizce kaynaklardan Türkçe cevap
   üretirken bozuk terim çevirileri üretiyor ve kendini tekrar etme eğiliminde. Parametre
   ayarı sıklığı azalttı, `trim_repetition()` semptomu kesiyor, ama kök neden model

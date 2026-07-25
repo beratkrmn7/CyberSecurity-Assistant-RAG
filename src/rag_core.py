@@ -262,40 +262,42 @@ SYSTEM_PROMPT = """Sen siber güvenlik asistanısın. Görevin, verilen bağlam 
 - Eğer aranan bilgi bağlamda yoksa uydurma, bilgi bulunmadığını söyle."""
 
 
-def trim_repetition(text, signature_words=6):
-    """Model kendini tekrar etmeye başladığı noktadan itibaren cevabı kırpar.
+TRUNCATION_NOTE = "\n\n_(Cevap, model kendini tekrar etmeye başladığı için kısaltıldı.)_"
+
+
+class RepetitionGuard:
+    """Akan metni cümle cümle izler ve model kendini tekrar edince haber verir.
 
     1.5B model, İngilizce bağlamdan Türkçe cevap üretirken zaman zaman aynı
     cümleyi token limiti dolana kadar tekrarlıyor. MAX_TOKENS ve TOP_K ayarları
-    bunun sıklığını azalttı ama tamamen bitirmedi (bkz. README). Burada
-    kullanıcıya ulaşan semptomu kesiyoruz: her cümlenin ilk `signature_words`
-    kelimesi imza olarak alınır, aynı imza ikinci kez görüldüğünde cevap o
-    noktada bitirilir.
+    bunun sıklığını azalttı ama bitirmedi (bkz. README). Her cümlenin ilk
+    `signature_words` kelimesi imza olarak alınır; aynı imza ikinci kez
+    görüldüğünde `feed()` True döner ve üretim orada kesilir.
+
+    Streaming sırasında çalıştığı için döngüye giren cevaplarda kalan token'lar
+    hiç beklenmez — hem çıktı temizlenir hem süre kısalır.
     """
-    if not text:
-        return text
 
-    sentences = re.split(r"(?<=[.!?])\s+", text.strip())
-    if len(sentences) < 3:
-        return text
+    def __init__(self, signature_words=6):
+        self.signature_words = signature_words
+        self._seen = Counter()
+        self._pending = ""
 
-    seen = Counter()
-    kept = []
-    truncated = False
-    for sentence in sentences:
-        words = re.findall(r"\w+", sentence.lower())
-        signature = " ".join(words[:signature_words])
-        if signature:
-            seen[signature] += 1
-            if seen[signature] > 1:
-                truncated = True
-                break
-        kept.append(sentence)
+    def feed(self, text):
+        """Yeni metin parçasını yutar. Tekrar başladıysa True döner."""
+        self._pending += text
+        parts = re.split(r"(?<=[.!?])\s+", self._pending)
+        self._pending = parts.pop() if parts else ""
 
-    if not truncated or not kept:
-        return text
-
-    return " ".join(kept).rstrip() + "\n\n_(Cevap, model kendini tekrar etmeye başladığı için kısaltıldı.)_"
+        for sentence in parts:
+            words = re.findall(r"\w+", sentence.lower())
+            signature = " ".join(words[: self.signature_words])
+            if not signature:
+                continue
+            self._seen[signature] += 1
+            if self._seen[signature] > 1:
+                return True
+        return False
 
 
 def _build_context(top_chunks):
@@ -316,12 +318,14 @@ def _build_context(top_chunks):
 
 
 def build_search_query(question, chat_history=None, max_context_words=40):
-    """Takip sorularında ("bu teknikleri açıkla") konuyu koruyacak arama sorgusu üretir.
+    """Takip sorularında ("bu teknikleri açıkla") konuyu taşıyan genişletilmiş sorgu üretir.
 
-    Önceki *asistan cevabını* eklemek cazip görünür ama cevap 600 token'a kadar
-    uzayabildiği için sorgu vektörünü sorunun kendisinden uzaklaştırır ve
-    retrieval'i bozar. Bunun yerine son *kullanıcı sorusunun* kısa bir kısmını
-    ekliyoruz: konu bilgisini taşır, vektörü seyreltmez.
+    Önceki *asistan cevabını* eklemek cazip görünür ama cevap yüzlerce token
+    uzunlukta olabildiği için sorgu vektörünü sorunun kendisinden uzaklaştırır.
+    Bunun yerine son *kullanıcı sorusunun* kısa bir kısmını ekliyoruz.
+
+    Bu fonksiyon genişletmenin *iyi fikir olup olmadığına* karar vermez; o karar
+    `retrieve_for_question()` içinde ölçümle veriliyor.
     """
     if not chat_history:
         return question
@@ -336,18 +340,83 @@ def build_search_query(question, chat_history=None, max_context_words=40):
     return f"{prev_short} {question}"
 
 
-def answer_query(question, chat_history=None, severities=None, sources=None):
-    """Soruyu yanıtlar: ilgili chunk'ları bulur, bağlamla birlikte LLM'e sorar."""
+# Türkçe karakterleri ASCII karşılıklarına indirger. Kullanıcılar "bunları"
+# yerine "bunlari" da yazıyor; eşleştirmeyi iki yazımda da çalıştırmak için
+# hem sözlük hem gelen soru aynı biçime normalize edilir.
+_TR_MAP = str.maketrans("ıİşŞğĞüÜöÖçÇâÂî", "iissgguuooccaai")
+
+
+def _normalize(text):
+    return text.translate(_TR_MAP).lower()
+
+
+# Kendi başına ayakta duramayan, önceki soruya işaret eden sorularda geçen
+# zamir ve işaret sözcükleri: "bu teknikleri açıkla", "bunları detaylandır".
+_ANAPHORA = {
+    _normalize(w)
+    for w in (
+        "bu", "bunu", "buna", "bunlar", "bunları", "bunların",
+        "şu", "şunu", "şunlar", "şunları",
+        "o", "onu", "ona", "onlar", "onları", "onların",
+        "aynı", "peki", "devamı",
+    )
+}
+
+
+def needs_context(question):
+    """Sorunun önceki bağlam olmadan anlamsız olup olmadığını söyler.
+
+    Yalnızca zamir/işaret sözcüğü aranır. Soru uzunluğuna bakmak kırılgan:
+    "Apache zafiyetleri neler?" kısadır ama konusunu kendi belirtir.
+    """
+    words = re.findall(r"\w+", _normalize(question))
+    return any(w in _ANAPHORA for w in words)
+
+
+def retrieve_for_question(question, chat_history=None, severities=None, sources=None):
+    """Arama sorgusunu seçip retrieval yapar.
+
+    Sorgu genişletme yalnızca soru zamirle önceki bağlama yaslanıyorsa yapılır
+    ("bu teknikleri detaylandır"). Konusunu kendi belirten sorular olduğu gibi
+    aranır — yoksa konu değişimlerinde önceki konu araya karışır.
+
+    Önce "iki sorguyu da dene, yüksek skoru seç" yaklaşımı denendi ve ölçümle
+    **yanlış** olduğu görüldü: farklı sorguların skorları kıyaslanabilir değil.
+    "Apache zafiyetleri neler?" tek başına 0.368 alıyor; önceki Lazarus
+    sorusuyla birleştirilmiş hali 0.560 alıyor ama dönen chunk'lar Lazarus
+    raporundan. Yüksek skoru seçmek, Apache sorusunu Lazarus içeriğiyle
+    cevaplamak olurdu.
+    """
+    if chat_history and needs_context(question):
+        search_query = build_search_query(question, chat_history)
+    else:
+        search_query = question
+
+    return get_top_chunks(search_query, severities=severities, sources=sources)
+
+
+def prepare_query(
+    question, chat_history=None, severities=None, sources=None, previous_chunks=None
+):
+    """Retrieval yapar ve LLM'e gönderilecek mesajları hazırlar.
+
+    Dönen sözlükte `ready` False ise LLM hiç çağrılmamalıdır; `answer` alanı
+    kullanıcıya gösterilecek hazır cevabı içerir (boş soru, filtre eşleşmemesi
+    veya eşiğin altında kalan benzerlik).
+    """
     if not question or not question.strip():
-        return {"answer": "Lütfen bir soru yaz.", "sources": [], "below_threshold": False}
+        return {
+            "ready": False,
+            "answer": "Lütfen bir soru yaz.",
+            "sources": [],
+            "below_threshold": False,
+        }
 
-    _, chat_client, _ = get_manager_and_clients()
-
-    search_query = build_search_query(question, chat_history)
-    ranked = get_top_chunks(search_query, severities=severities, sources=sources)
+    ranked = retrieve_for_question(question, chat_history, severities, sources)
 
     if not ranked:
         return {
+            "ready": False,
             "answer": "Seçilen filtrelere uyan kayıt bulunamadı. Filtreleri "
             "genişletmeyi ya da `python scripts/ingest_data.py` ile veritabanını "
             "oluşturmayı dene.",
@@ -356,10 +425,20 @@ def answer_query(question, chat_history=None, severities=None, sources=None):
         }
 
     # Eşiğin altındaki sonuçlarla LLM'i hiç çağırmıyoruz: hem uydurma riskini
-    # kaynağında kesiyor hem de 30-50 saniyelik üretimi boşa harcamıyor.
+    # kaynağında kesiyor hem de 15-20 saniyelik üretimi boşa harcamıyor.
     top_chunks = [c for c in ranked if c[0] >= MIN_SCORE]
+
+    # "bunları detaylandır" gibi bir soru zaten önceki turda gösterilen
+    # kayıtları kastediyor. Genişletilmiş sorgu seyreltildiği için skoru eşiğin
+    # altına düşebiliyor (ölçülen vaka: 0.441 olan Apache sorusu "bunlari
+    # detaylandir" eklenince 0.382'ye iniyordu ve meşru bir takip sorusu
+    # reddediliyordu). Bu durumda önceki turun chunk'larına dönüyoruz.
+    if not top_chunks and previous_chunks and needs_context(question):
+        top_chunks = previous_chunks
+
     if not top_chunks:
         return {
+            "ready": False,
             "answer": (
                 "Bu soruyla ilgili bilgi veritabanında bulunamadı, bu yüzden cevap "
                 f"üretmiyorum. En yakın kaydın benzerlik skoru {ranked[0][0]:.3f}, "
@@ -370,7 +449,7 @@ def answer_query(question, chat_history=None, severities=None, sources=None):
             "below_threshold": True,
         }
 
-    context, sources = _build_context(top_chunks)
+    context, source_list = _build_context(top_chunks)
 
     user_prompt = f"""Bağlam belgeler:
 {context}
@@ -387,28 +466,82 @@ Lütfen bağlamdaki bilgilere dayanarak detaylı bir Türkçe yanıt ver."""
         )
     messages.append({"role": "user", "content": user_prompt})
 
-    chat_client.settings.max_tokens = MAX_TOKENS
-    chat_client.settings.temperature = TEMPERATURE
-    if hasattr(chat_client.settings, "top_p"):
-        chat_client.settings.top_p = 0.95
-    if hasattr(chat_client.settings, "frequency_penalty"):
-        chat_client.settings.frequency_penalty = FREQUENCY_PENALTY
-    if hasattr(chat_client.settings, "presence_penalty"):
-        chat_client.settings.presence_penalty = PRESENCE_PENALTY
+    return {
+        "ready": True,
+        "messages": messages,
+        "sources": source_list,
+        # Takip sorularında geri dönebilmek için seçilen chunk'ları da veriyoruz;
+        # çağıran bunu bir sonraki turda `previous_chunks` olarak geçirir.
+        "chunks": top_chunks,
+        "below_threshold": False,
+    }
 
+
+def _apply_settings(chat_client):
+    settings = chat_client.settings
+    settings.max_tokens = MAX_TOKENS
+    settings.temperature = TEMPERATURE
+    if hasattr(settings, "top_p"):
+        settings.top_p = 0.95
+    if hasattr(settings, "frequency_penalty"):
+        settings.frequency_penalty = FREQUENCY_PENALTY
+    if hasattr(settings, "presence_penalty"):
+        settings.presence_penalty = PRESENCE_PENALTY
+
+
+def _describe_error(e):
+    """Hata mesajını uydurmadan, gerçek tipiyle birlikte raporlar."""
+    return (
+        f"Model yanıt üretemedi.\n\n"
+        f"Hata türü: `{type(e).__name__}`\n\n"
+        f"Ayrıntı: {e}\n\n"
+        "Aynı modeli kullanan başka bir işlem (ör. `scripts/ingest_data.py` veya "
+        "ikinci bir uygulama penceresi) çalışıyorsa kapatıp tekrar dene."
+    )
+
+
+def stream_completion(messages):
+    """Cevabı parça parça üretir; model kendini tekrar etmeye başlarsa erken durur.
+
+    Streaming'in iki faydası var: kullanıcı ilk kelimeleri ~7 saniyede görür
+    (tamamını beklemek ~20 saniye), ve döngüye giren cevaplarda üretimi
+    tüketmeyi bırakarak beklemeyi kısaltırız.
+    """
+    _, chat_client, _ = get_manager_and_clients()
+    _apply_settings(chat_client)
+
+    guard = RepetitionGuard()
     try:
-        response = chat_client.complete_chat(messages)
-        if getattr(response, "choices", None):
-            answer = trim_repetition(response.choices[0].message.content or "") or "Cevap üretilemedi."
-        else:
-            answer = "Cevap üretilemedi."
-    except Exception as e:
-        if "cancel" in str(e).lower():
-            answer = (
-                "Model yanıt üretirken işlem iptal edildi veya zaman aşımına uğradı. "
-                "Lütfen soruyu tekrar sor."
-            )
-        else:
-            answer = f"Model yanıt verirken bir hata oluştu: {e}"
+        for chunk in chat_client.complete_streaming_chat(messages):
+            if not chunk.choices:
+                continue
+            delta = chunk.choices[0].delta.content
+            if not delta:
+                continue
 
-    return {"answer": answer, "sources": sources, "below_threshold": False}
+            yield delta
+            if guard.feed(delta):
+                yield TRUNCATION_NOTE
+                return
+    except Exception as e:
+        yield f"\n\n{_describe_error(e)}"
+
+
+def answer_query(
+    question, chat_history=None, severities=None, sources=None, previous_chunks=None
+):
+    """Soruyu yanıtlar. Streaming'i içeride tüketip tam cevabı döndürür."""
+    prepared = prepare_query(question, chat_history, severities, sources, previous_chunks)
+    if not prepared["ready"]:
+        return {
+            "answer": prepared["answer"],
+            "sources": prepared["sources"],
+            "below_threshold": prepared["below_threshold"],
+        }
+
+    answer = "".join(stream_completion(prepared["messages"])).strip()
+    return {
+        "answer": answer or "Cevap üretilemedi.",
+        "sources": prepared["sources"],
+        "below_threshold": False,
+    }
