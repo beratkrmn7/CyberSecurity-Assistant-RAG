@@ -2,7 +2,14 @@ import os
 
 import streamlit as st
 
-from src.rag_core import ModelNotReadyError, answer_query, get_manager_and_clients, ingest_single_pdf
+from src.rag_core import (
+    ModelNotReadyError,
+    answer_query,
+    get_available_severities,
+    get_available_sources,
+    get_manager_and_clients,
+    ingest_single_pdf,
+)
 
 st.set_page_config(
     page_title="Siber Güvenlik Asistanı",
@@ -56,6 +63,23 @@ with st.sidebar:
         st.success(f"'{uploaded_file.name}' eklendi ({added} chunk).")
 
     st.markdown("---")
+    st.header("Filtreler")
+    try:
+        all_severities = get_available_severities()
+        all_sources = get_available_sources()
+    except Exception:
+        all_severities, all_sources = [], []
+
+    selected_severities = st.multiselect("Severity", all_severities, default=[])
+    if selected_severities:
+        st.caption(
+            "Severity seçiliyken PDF raporları aramaya dahil edilmez "
+            "(PDF chunk'larının severity değeri yoktur)."
+        )
+    selected_sources = st.multiselect("Kaynak", all_sources, default=[])
+    st.caption("Boş bırakılırsa filtre uygulanmaz.")
+
+    st.markdown("---")
     st.header("Ayarlar")
     show_sources = st.toggle("Kaynakları göster", value=True)
 
@@ -92,7 +116,12 @@ if query:
 
     with st.chat_message("assistant"):
         with st.spinner("Model yanıt üretiyor... (donanıma bağlı olarak 30-50 sn sürebilir)"):
-            result = answer_query(query, chat_history=st.session_state.messages[:-1])
+            result = answer_query(
+                query,
+                chat_history=st.session_state.messages[:-1],
+                severities=selected_severities,
+                sources=selected_sources,
+            )
 
         st.write(result["answer"])
 

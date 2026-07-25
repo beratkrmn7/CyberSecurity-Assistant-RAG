@@ -164,14 +164,22 @@ def embed_text(text):
     return vector / norm if norm > 0 else vector
 
 
-def get_top_chunks(query, top_k=TOP_K):
-    """Sorguya en benzer `top_k` chunk'ı (skor, kaynak, id, severity, metin) döndürür."""
-    query_emb = embed_text(query)
+def get_top_chunks(query, top_k=TOP_K, severities=None, sources=None):
+    """Sorguya en benzer `top_k` chunk'ı (skor, kaynak, id, severity, metin) döndürür.
 
+    `severities` / `sources` verilirse arama önce bu metadata'ya göre daraltılır.
+    Saf semantik arama "severity'si CRITICAL olanlar" gibi kategorik kısıtları
+    kendi başına uygulayamadığı için bu filtreler gerekli.
+    """
     rows = load_all_embeddings()
+    if severities:
+        rows = [r for r in rows if r[2] in severities]
+    if sources:
+        rows = [r for r in rows if r[0] in sources]
     if not rows:
         return []
 
+    query_emb = embed_text(query)
     chunk_matrix = np.stack([r[4] for r in rows])
     scores = chunk_matrix @ query_emb
 
@@ -240,21 +248,39 @@ def _build_context(top_chunks):
     return "\n\n---\n\n".join(context_parts), sources
 
 
-def answer_query(question, chat_history=None):
+def build_search_query(question, chat_history=None, max_context_words=40):
+    """Takip sorularında ("bu teknikleri açıkla") konuyu koruyacak arama sorgusu üretir.
+
+    Önceki *asistan cevabını* eklemek cazip görünür ama cevap 600 token'a kadar
+    uzayabildiği için sorgu vektörünü sorunun kendisinden uzaklaştırır ve
+    retrieval'i bozar. Bunun yerine son *kullanıcı sorusunun* kısa bir kısmını
+    ekliyoruz: konu bilgisini taşır, vektörü seyreltmez.
+    """
+    if not chat_history:
+        return question
+
+    prev_user = next(
+        (m["content"] for m in reversed(chat_history) if m.get("role") == "user"), None
+    )
+    if not prev_user:
+        return question
+
+    prev_short = " ".join(prev_user.split()[:max_context_words])
+    return f"{prev_short} {question}"
+
+
+def answer_query(question, chat_history=None, severities=None, sources=None):
     """Soruyu yanıtlar: ilgili chunk'ları bulur, bağlamla birlikte LLM'e sorar."""
     _, chat_client, _ = get_manager_and_clients()
 
-    search_query = question
-    if chat_history:
-        last_msg = chat_history[-1]["content"]
-        search_query = f"{last_msg} {question}"
-
-    top_chunks = get_top_chunks(search_query)
+    search_query = build_search_query(question, chat_history)
+    top_chunks = get_top_chunks(search_query, severities=severities, sources=sources)
 
     if not top_chunks:
         return {
-            "answer": "Veritabanında hiç kayıt yok. Lütfen önce "
-            "`python scripts/ingest_data.py` ile veritabanını oluştur.",
+            "answer": "Seçilen filtrelere uyan kayıt bulunamadı. Filtreleri "
+            "genişletmeyi ya da `python scripts/ingest_data.py` ile veritabanını "
+            "oluşturmayı dene.",
             "sources": [],
         }
 
