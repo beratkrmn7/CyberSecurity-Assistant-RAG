@@ -1,27 +1,42 @@
-import logging
-import warnings
+"""Terminal arayüzü — RAG hattını arayüz olmadan hızlıca test etmek için."""
 
-# Streamlit'in arayüz dışında (CLI'da) çalışırken verdiği gereksiz uyarıları gizle
-logging.getLogger("streamlit").setLevel(logging.ERROR)
-warnings.filterwarnings("ignore")
+import sys
 
-from src.rag_core import answer_query
+from src.rag_core import ModelNotReadyError, answer_query
+
 
 def main():
     print("Siber Güvenlik RAG Asistanı (CLI)")
     print("Çıkmak için 'q' yaz.\n")
+
     while True:
-        query = input("Soru: ").strip()
+        try:
+            query = input("Soru: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+
         if query.lower() == "q":
             break
         if not query:
             continue
-        result = answer_query(query)
+
+        try:
+            result = answer_query(query)
+        except ModelNotReadyError as e:
+            print(f"\nHATA: {e}\n", file=sys.stderr)
+            return 1
+
         print(f"\nCevap:\n{result['answer']}")
-        print("\nKaynaklar:")
-        for src in result["sources"]:
-            print(f"  - {src['source']} | {src['id']} | {src['severity']} | skor: {src['score']}")
+        if result["sources"]:
+            print("\nKaynaklar:")
+            for src in result["sources"]:
+                sev = src["severity"] or "-"
+                print(f"  - {src['source']} | {src['id']} | {sev} | skor: {src['score']}")
         print()
 
+    return 0
+
+
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

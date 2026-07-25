@@ -1,77 +1,179 @@
-import json, sqlite3, os, numpy as np, re
+"""RAG çekirdeği: retrieval + LLM üretimi.
+
+Bu modül bilinçli olarak arayüzden (Streamlit) bağımsızdır. Böylece aynı
+mantık hem `app.py` (web) hem `cli_app.py` (terminal) tarafından, hiçbir UI
+kütüphanesi yüklemeye gerek kalmadan kullanılabilir. Önbellekleme modül
+seviyesindeki basit singleton'larla yapılır; Python modülleri `sys.modules`
+içinde tutulduğu için bu önbellek Streamlit'in her rerun'ında da korunur.
+"""
+
+import json
+import os
+import sqlite3
+
+import numpy as np
 from dotenv import load_dotenv
 from foundry_local_sdk import Configuration, FoundryLocalManager
-import streamlit as st
-import PyPDF2
+
+from src.chunking import chunk_pdf
 
 load_dotenv()
 
-DB_PATH    = os.getenv("DB_PATH", "knowledge_base.db")
+DB_PATH = os.getenv("DB_PATH", "knowledge_base.db")
 MODEL_NAME = os.getenv("MODEL_NAME", "qwen2.5-1.5b")
-EMBED_MODEL= os.getenv("EMBED_MODEL", "qwen3-embedding-0.6b")
-TOP_K      = int(os.getenv("TOP_K", 3))
+EMBED_MODEL = os.getenv("EMBED_MODEL", "qwen3-embedding-0.6b")
+APP_NAME = os.getenv("APP_NAME", "cybersec-rag-assistant")
+TOP_K = int(os.getenv("TOP_K", 3))
 
-@st.cache_resource(show_spinner="Yapay Zeka Modelleri Yükleniyor (Bir kez beklenecek)...")
+MAX_TOKENS = int(os.getenv("MAX_TOKENS", 600))
+TEMPERATURE = float(os.getenv("TEMPERATURE", 0.3))
+
+
+class ModelNotReadyError(RuntimeError):
+    """Foundry Local modeli diskte yok veya yüklenemedi.
+
+    Ayrı bir tip olarak tanımlanmıştır ki arayüz katmanı bunu ham bir
+    stack trace yerine anlaşılır bir mesaja çevirebilsin.
+    """
+
+
+# ── Model istemcileri (modül seviyesinde önbellek) ───────────────
+_clients = None
+
+
 def get_manager_and_clients():
-    config = Configuration(app_name="cybersec-rag-assistant")
+    """Foundry Local yöneticisini ve chat/embedding istemcilerini döndürür.
+
+    İlk çağrıda modeller yüklenir (yavaş), sonraki çağrılar önbellekten gelir.
+    """
+    global _clients
+    if _clients is not None:
+        return _clients
+
+    config = Configuration(app_name=APP_NAME)
+    try:
+        FoundryLocalManager.initialize(config)
+    except Exception:
+        # Zaten initialize edilmişse SDK hata atar; bu durum sorun değil.
+        pass
+    manager = FoundryLocalManager.instance
+
+    embed_client = _load_client(manager, EMBED_MODEL, "embedding")
+    chat_client = _load_client(manager, MODEL_NAME, "chat")
+
+    _clients = (manager, chat_client, embed_client)
+    return _clients
+
+
+def _load_client(manager, alias, kind):
+    """Tek bir modeli yükleyip ilgili istemciyi döndürür."""
+    try:
+        model = manager.catalog.get_model(alias)
+        model.load()
+    except Exception as e:
+        raise ModelNotReadyError(
+            f"'{alias}' modeli yüklenemedi. Model diske indirilmemiş olabilir. "
+            f"Şu komutla indirebilirsin: python scripts/download_models.py\n"
+            f"Orijinal hata: {e}"
+        ) from e
+
+    if kind == "embedding":
+        return model.get_embedding_client()
+
+    if hasattr(model, "get_chat_client"):
+        return model.get_chat_client()
+    return model.create_chat_client()
+
+
+def models_ready():
+    """Her iki modelin de diskte olup olmadığını yükleme yapmadan kontrol eder."""
+    config = Configuration(app_name=APP_NAME)
     try:
         FoundryLocalManager.initialize(config)
     except Exception:
         pass
     manager = FoundryLocalManager.instance
-    
-    # Embed client yükle
-    embed_model = manager.catalog.get_model(EMBED_MODEL)
-    embed_model.load()
-    embed_client = embed_model.get_embedding_client()
-    
-    # Chat client yükle
-    chat_model = manager.catalog.get_model(MODEL_NAME)
-    chat_model.load()
-    chat_client = chat_model.get_chat_client() if hasattr(chat_model, "get_chat_client") else chat_model.create_chat_client()
+    missing = []
+    for alias in (EMBED_MODEL, MODEL_NAME):
+        try:
+            if not manager.catalog.get_model(alias).is_cached:
+                missing.append(alias)
+        except Exception:
+            missing.append(alias)
+    return (len(missing) == 0), missing
 
-    return manager, chat_client, embed_client
 
-@st.cache_data(show_spinner=False)
+# ── Vektör önbelleği ─────────────────────────────────────────────
+_embeddings_cache = None
+
+
 def load_all_embeddings():
-    """Tüm veritabanını başlangıçta RAM'e yükle ve hızlı arama için normalize et."""
+    """Tüm chunk'ları RAM'e yükler ve vektörleri normalize eder.
+
+    Vektörler bir kez normalize edildiği için arama sırasında kosinüs
+    benzerliği yalnızca bir iç çarpıma (dot product) indirgenir.
+    """
+    global _embeddings_cache
+    if _embeddings_cache is not None:
+        return _embeddings_cache
+
     conn = sqlite3.connect(DB_PATH)
-    rows = conn.execute(
-        "SELECT source, source_id, severity, chunk_text, embedding FROM chunks"
-    ).fetchall()
-    conn.close()
-    
+    try:
+        rows = conn.execute(
+            "SELECT source, source_id, severity, chunk_text, embedding FROM chunks"
+        ).fetchall()
+    finally:
+        conn.close()
+
     results = []
-    for r in rows:
-        emb = np.array(json.loads(r[4]))
+    for source, source_id, severity, chunk_text, embedding_json in rows:
+        emb = np.asarray(json.loads(embedding_json), dtype=np.float32)
         norm = np.linalg.norm(emb)
         if norm > 0:
             emb = emb / norm
-        results.append((r[0], r[1], r[2], r[3], emb))
-    return results
+        results.append((source, source_id, severity, chunk_text, emb))
 
-def cosine_similarity(a, b):
-    a, b = np.array(a), np.array(b)
-    return float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-10))
+    _embeddings_cache = results
+    return _embeddings_cache
 
-def get_top_chunks(query: str, top_k: int = TOP_K):
+
+def invalidate_embeddings_cache():
+    """Veritabanına yeni chunk eklendikten sonra çağrılmalıdır."""
+    global _embeddings_cache
+    _embeddings_cache = None
+
+
+def get_available_severities():
+    """Veritabanında bulunan severity değerlerini döndürür (NULL'lar hariç)."""
+    return sorted({r[2] for r in load_all_embeddings() if r[2]})
+
+
+def get_available_sources():
+    """Veritabanında bulunan kaynak adlarını döndürür."""
+    return sorted({r[0] for r in load_all_embeddings()})
+
+
+# ── Retrieval ────────────────────────────────────────────────────
+def embed_text(text):
+    """Tek bir metni normalize edilmiş vektöre çevirir."""
     _, _, embed_client = get_manager_and_clients()
-    
-    vector_result = embed_client.generate_embedding(query)
-    query_emb = np.array(vector_result.data[0].embedding)
-    
-    # Gelen sorguyu normalize et
-    q_norm = np.linalg.norm(query_emb)
-    if q_norm > 0:
-        query_emb = query_emb / q_norm
+    vector = np.asarray(
+        embed_client.generate_embedding(text).data[0].embedding, dtype=np.float32
+    )
+    norm = np.linalg.norm(vector)
+    return vector / norm if norm > 0 else vector
+
+
+def get_top_chunks(query, top_k=TOP_K):
+    """Sorguya en benzer `top_k` chunk'ı (skor, kaynak, id, severity, metin) döndürür."""
+    query_emb = embed_text(query)
 
     rows = load_all_embeddings()
     if not rows:
         return []
 
-    # Matris zaten normalize edildiği için sadece dot product (Çok daha hızlı)
-    chunk_matrix = np.array([r[4] for r in rows])
-    scores = np.dot(chunk_matrix, query_emb)
+    chunk_matrix = np.stack([r[4] for r in rows])
+    scores = chunk_matrix @ query_emb
 
     top_idx = np.argsort(scores)[::-1][:top_k]
 
@@ -79,117 +181,39 @@ def get_top_chunks(query: str, top_k: int = TOP_K):
     for i in top_idx:
         source, source_id, severity, chunk_text, _ = rows[i]
         results.append((float(scores[i]), source, source_id, severity, chunk_text))
-
     return results
 
-def smart_chunk_text(text, max_words=150, overlap_words=30):
-    """
-    Metni cümle bazında gruplayarak böler. Cümleleri ortadan kesmemeye çalışır.
-    Eğer bir cümle çok uzun değilse bütünlüğünü korur.
-    """
-    sentences = re.split(r'(?<=[.!?])\s+', text.replace('\n', ' '))
-    
-    chunks = []
-    current_chunk_sentences = []
-    current_word_count = 0
-    
-    for sentence in sentences:
-        sentence = sentence.strip()
-        if not sentence:
-            continue
-            
-        words = sentence.split()
-        word_count = len(words)
-        
-        if current_word_count + word_count <= max_words:
-            current_chunk_sentences.append(sentence)
-            current_word_count += word_count
-        else:
-            if current_chunk_sentences:
-                chunks.append(" ".join(current_chunk_sentences))
-            
-            # overlap mantığı: son birkaç cümleyi sakla
-            overlap_sentences = []
-            overlap_count = 0
-            for s in reversed(current_chunk_sentences):
-                s_words = len(s.split())
-                if overlap_count + s_words <= overlap_words:
-                    overlap_sentences.insert(0, s)
-                    overlap_count += s_words
-                else:
-                    break
-                    
-            current_chunk_sentences = overlap_sentences + [sentence]
-            current_word_count = sum(len(s.split()) for s in current_chunk_sentences)
 
-    if current_chunk_sentences:
-        chunks.append(" ".join(current_chunk_sentences))
-        
-    return chunks
+# ── Ingestion (arayüzden PDF yükleme) ────────────────────────────
+def ingest_single_pdf(pdf_path):
+    """Tek bir PDF'i parçalayıp vektörleyerek veritabanına ekler.
 
-def ingest_single_pdf(pdf_path: str):
-    """Tek bir PDF dosyasını okur, parçalar, vektörler ve veritabanına ekler."""
+    Eklenen chunk sayısını döndürür.
+    """
     _, _, embed_client = get_manager_and_clients()
-    conn = sqlite3.connect(DB_PATH)
-    
-    # Read PDF
-    with open(pdf_path, "rb") as f:
-        reader = PyPDF2.PdfReader(f)
-        full_text = ""
-        for page in reader.pages:
-            full_text += page.extract_text() + "\n"
-            
-    # Chunking
-    chunks = smart_chunk_text(full_text, max_words=150, overlap_words=30)
+    chunks = chunk_pdf(pdf_path)
     pdf_file = os.path.basename(pdf_path)
-    
-    # Embedding and Inserting
-    for i, chunk in enumerate(chunks):
-        if len(chunk.strip()) < 50:
-            continue
-        vector_result = embed_client.generate_embedding(chunk)
-        embedding = vector_result.data[0].embedding
-        conn.execute(
-            "INSERT INTO chunks (source, source_id, severity, chunk_text, embedding) VALUES (?,?,?,?,?)",
-            (pdf_file, f"chunk_{i}", None, chunk, json.dumps(embedding))
-        )
-        
-    conn.commit()
-    conn.close()
-    
-    # Ön belleği temizle ki yeni vektörler aramaya dahil olsun
-    load_all_embeddings.clear()
 
-def answer_query(question: str, chat_history: list = None) -> dict:
-    """
-    Soru alır, ilgili chunk'ları bulur, LLM'e sorar.
-    """
-    _, chat_client, _ = get_manager_and_clients()
-    # Sohbet geçmişi varsa, bağlamı kaybetmemek için son asistan cevabını aramaya dahil et (Query Expansion)
-    search_query = question
-    if chat_history and len(chat_history) > 0:
-        last_msg = chat_history[-1]["content"]
-        # Arama sorgusunu zenginleştir (örn: "bu teknikleri açıkla" -> "Önceki cevap + bu teknikleri açıkla")
-        search_query = f"{last_msg} {question}"
-        
-    top_chunks = get_top_chunks(search_query)
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        for i, chunk in enumerate(chunks):
+            embedding = embed_client.generate_embedding(chunk).data[0].embedding
+            conn.execute(
+                "INSERT INTO chunks (source, source_id, severity, chunk_text, embedding) "
+                "VALUES (?,?,?,?,?)",
+                (pdf_file, f"chunk_{i}", None, chunk, json.dumps(embedding)),
+            )
+        conn.commit()
+    finally:
+        conn.close()
 
-    if not top_chunks:
-        return {
-            "answer": "Veritabanında ilgili bilgi bulunamadı. Lütfen önce veritabanını oluşturun.",
-            "sources": []
-        }
+    # Yeni vektörlerin aramaya dahil olması için önbelleği düşür
+    invalidate_embeddings_cache()
+    return len(chunks)
 
-    # Context oluştur
-    context_parts = []
-    sources       = []
-    for score, source, source_id, severity, chunk_text in top_chunks:
-        context_parts.append(f"[Kaynak: {source} | {source_id}]\n{chunk_text}")
-        sources.append({"source": source, "id": source_id, "severity": severity, "score": round(score, 3)})
 
-    context = "\n\n---\n\n".join(context_parts)
-
-    system_prompt = """Sen siber güvenlik asistanısın. Görevin, verilen bağlam belgelerine dayanarak soruları TÜRKÇE yanıtlamaktır.
+# ── Generation ───────────────────────────────────────────────────
+SYSTEM_PROMPT = """Sen siber güvenlik asistanısın. Görevin, verilen bağlam belgelerine dayanarak soruları TÜRKÇE yanıtlamaktır.
 
 Önemli Kurallar:
 - Sadece verilen bağlam bilgisini kullan.
@@ -198,6 +222,44 @@ def answer_query(question: str, chat_history: list = None) -> dict:
 - Anlamsız çeviriler yapma ('malicious' için 'zararlı', 'compromised' için 'ele geçirilmiş' kullan).
 - Eğer aranan bilgi bağlamda yoksa uydurma, bilgi bulunmadığını söyle."""
 
+
+def _build_context(top_chunks):
+    """Chunk listesinden prompt bağlamı ve kaynak listesi üretir."""
+    context_parts = []
+    sources = []
+    for score, source, source_id, severity, chunk_text in top_chunks:
+        context_parts.append(f"[Kaynak: {source} | {source_id}]\n{chunk_text}")
+        sources.append(
+            {
+                "source": source,
+                "id": source_id,
+                "severity": severity,
+                "score": round(score, 3),
+            }
+        )
+    return "\n\n---\n\n".join(context_parts), sources
+
+
+def answer_query(question, chat_history=None):
+    """Soruyu yanıtlar: ilgili chunk'ları bulur, bağlamla birlikte LLM'e sorar."""
+    _, chat_client, _ = get_manager_and_clients()
+
+    search_query = question
+    if chat_history:
+        last_msg = chat_history[-1]["content"]
+        search_query = f"{last_msg} {question}"
+
+    top_chunks = get_top_chunks(search_query)
+
+    if not top_chunks:
+        return {
+            "answer": "Veritabanında hiç kayıt yok. Lütfen önce "
+            "`python scripts/ingest_data.py` ile veritabanını oluştur.",
+            "sources": [],
+        }
+
+    context, sources = _build_context(top_chunks)
+
     user_prompt = f"""Bağlam belgeler:
 {context}
 
@@ -205,31 +267,32 @@ Soru: {question}
 
 Lütfen bağlamdaki bilgilere dayanarak detaylı bir Türkçe yanıt ver."""
 
-    messages = [{"role": "system", "content": system_prompt}]
-    
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
     if chat_history:
-        # Sadece son 6 mesajı (3 tur) al ki context sınırı aşılmasın
-        for msg in chat_history[-6:]:
-            messages.append({"role": msg["role"], "content": msg["content"]})
-            
+        # Bağlam sınırını zorlamamak için yalnızca son 3 turu taşı
+        messages.extend(
+            {"role": m["role"], "content": m["content"]} for m in chat_history[-6:]
+        )
     messages.append({"role": "user", "content": user_prompt})
 
-    # Doğru Foundry Local API kullanımı
-    chat_client.settings.max_tokens = 600
-    chat_client.settings.temperature = 0.3
+    chat_client.settings.max_tokens = MAX_TOKENS
+    chat_client.settings.temperature = TEMPERATURE
     if hasattr(chat_client.settings, "top_p"):
         chat_client.settings.top_p = 0.95
-        
+
     try:
-        response_obj = chat_client.complete_chat(messages)
-        if hasattr(response_obj, "choices") and response_obj.choices:
-            answer = response_obj.choices[0].message.content or ""
+        response = chat_client.complete_chat(messages)
+        if getattr(response, "choices", None):
+            answer = response.choices[0].message.content or "Cevap üretilemedi."
         else:
             answer = "Cevap üretilemedi."
     except Exception as e:
-        if "cancelled" in str(e).lower() or "canceled" in str(e).lower():
-            answer = f"Model yanıt üretirken işlem iptal edildi veya zaman aşımına uğradı (Timeout). Lütfen soruyu tekrar sorun."
+        if "cancel" in str(e).lower():
+            answer = (
+                "Model yanıt üretirken işlem iptal edildi veya zaman aşımına uğradı. "
+                "Lütfen soruyu tekrar sor."
+            )
         else:
-            answer = f"Model yanıt verirken bir hata oluştu: {str(e)}"
+            answer = f"Model yanıt verirken bir hata oluştu: {e}"
 
     return {"answer": answer, "sources": sources}
