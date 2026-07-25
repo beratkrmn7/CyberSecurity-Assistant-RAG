@@ -28,6 +28,15 @@ TOP_K = int(os.getenv("TOP_K", 3))
 MAX_TOKENS = int(os.getenv("MAX_TOKENS", 600))
 TEMPERATURE = float(os.getenv("TEMPERATURE", 0.3))
 
+# Bir chunk'ın "ilgili" sayılması için gereken en düşük kosinüs benzerliği.
+# 14 soruluk bir probe setiyle ölçüldü (bkz. README "Değerlendirme"):
+#   alakalı sorular   -> 0.406 .. 0.604
+#   alakasız sorular  -> 0.209 .. 0.414
+# Dağılımlar hafifçe çakıştığı için kusursuz ayrım yok. 0.40 recall'ı
+# önceliyor: gerçek soruyu reddetmemeyi, zayıf bağlamla cevap vermeye tercih
+# ediyoruz; system prompt'taki "bilgi yoksa söyle" talimatı ikinci savunma hattı.
+MIN_SCORE = float(os.getenv("MIN_SCORE", 0.40))
+
 
 class ModelNotReadyError(RuntimeError):
     """Foundry Local modeli diskte yok veya yüklenemedi.
@@ -164,12 +173,15 @@ def embed_text(text):
     return vector / norm if norm > 0 else vector
 
 
-def get_top_chunks(query, top_k=TOP_K, severities=None, sources=None):
+def get_top_chunks(query, top_k=TOP_K, severities=None, sources=None, min_score=None):
     """Sorguya en benzer `top_k` chunk'ı (skor, kaynak, id, severity, metin) döndürür.
 
     `severities` / `sources` verilirse arama önce bu metadata'ya göre daraltılır.
     Saf semantik arama "severity'si CRITICAL olanlar" gibi kategorik kısıtları
     kendi başına uygulayamadığı için bu filtreler gerekli.
+
+    `min_score` verilirse bu benzerliğin altındaki chunk'lar atılır. Varsayılan
+    None: fonksiyon saf bir sıralayıcı olarak kalır, eşiği çağıran uygular.
     """
     rows = load_all_embeddings()
     if severities:
@@ -187,8 +199,11 @@ def get_top_chunks(query, top_k=TOP_K, severities=None, sources=None):
 
     results = []
     for i in top_idx:
+        score = float(scores[i])
+        if min_score is not None and score < min_score:
+            continue
         source, source_id, severity, chunk_text, _ = rows[i]
-        results.append((float(scores[i]), source, source_id, severity, chunk_text))
+        results.append((score, source, source_id, severity, chunk_text))
     return results
 
 
@@ -271,17 +286,36 @@ def build_search_query(question, chat_history=None, max_context_words=40):
 
 def answer_query(question, chat_history=None, severities=None, sources=None):
     """Soruyu yanıtlar: ilgili chunk'ları bulur, bağlamla birlikte LLM'e sorar."""
+    if not question or not question.strip():
+        return {"answer": "Lütfen bir soru yaz.", "sources": [], "below_threshold": False}
+
     _, chat_client, _ = get_manager_and_clients()
 
     search_query = build_search_query(question, chat_history)
-    top_chunks = get_top_chunks(search_query, severities=severities, sources=sources)
+    ranked = get_top_chunks(search_query, severities=severities, sources=sources)
 
-    if not top_chunks:
+    if not ranked:
         return {
             "answer": "Seçilen filtrelere uyan kayıt bulunamadı. Filtreleri "
             "genişletmeyi ya da `python scripts/ingest_data.py` ile veritabanını "
             "oluşturmayı dene.",
             "sources": [],
+            "below_threshold": False,
+        }
+
+    # Eşiğin altındaki sonuçlarla LLM'i hiç çağırmıyoruz: hem uydurma riskini
+    # kaynağında kesiyor hem de 30-50 saniyelik üretimi boşa harcamıyor.
+    top_chunks = [c for c in ranked if c[0] >= MIN_SCORE]
+    if not top_chunks:
+        return {
+            "answer": (
+                "Bu soruyla ilgili bilgi veritabanında bulunamadı, bu yüzden cevap "
+                f"üretmiyorum. En yakın kaydın benzerlik skoru {ranked[0][0]:.3f}, "
+                f"eşik {MIN_SCORE:.2f}. Soruyu farklı ifade edebilir veya ilgili "
+                "raporu yükleyebilirsin."
+            ),
+            "sources": [],
+            "below_threshold": True,
         }
 
     context, sources = _build_context(top_chunks)
@@ -321,4 +355,4 @@ Lütfen bağlamdaki bilgilere dayanarak detaylı bir Türkçe yanıt ver."""
         else:
             answer = f"Model yanıt verirken bir hata oluştu: {e}"
 
-    return {"answer": answer, "sources": sources}
+    return {"answer": answer, "sources": sources, "below_threshold": False}
