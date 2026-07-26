@@ -1,0 +1,198 @@
+# Çalışma notları — 2026-07-26
+
+Bu dosya bir oturumda yapılanları, **neden** yapıldığını ve açık kalan sorunları
+kaydeder. Amaç: aylar sonra dönüldüğünde kararların gerekçesinin kaybolmaması.
+Ölçüm tabloları ve ayrıntılı gerekçeler README'de; burada özet ve yol haritası var.
+
+---
+
+## Bu oturumda ne yapıldı
+
+### 1. Arayüz: Streamlit → FastAPI + kendi frontend'i
+
+Streamlit bırakıldı. Sebep sadece görsel değildi, iki somut kusur vardı:
+
+- **Kaynaklar geçmişte kalmıyordu.** Sohbet geçmişi yalnızca `role`/`content`
+  tuttuğu için sayfa her yeniden çalıştığında eski cevapların kaynak listeleri
+  kayboluyordu. Kaynak gösterimi projenin ana çıktılarından biri olduğu için bu
+  küçük bir kusur değildi.
+- **Akış sunucu tarafında yeniden çiziliyordu**, bunu telafi etmek için
+  `batch_stream()` yazmak gerekmişti.
+
+Yeni yapı: `server.py` (FastAPI, SSE) + `web/` (üç statik dosya, framework yok,
+CDN yok — çevrimdışı çalışma gereksinimi).
+
+`src/rag_core.py` arayüzden bağımsız yazıldığı için geçiş çekirdeğe **tek satır
+değişiklik gerektirmedi**. Bu tasarım kararı burada karşılığını verdi.
+
+### 2. Retrieval kapısı: içeriksiz sorgu hatası düzeltildi
+
+**Bildirilen hata:** "cevap ver" sorgusu 0.409 skorla 0.40 eşiğini sıyırıyor ve
+model alakasız CVE'lerle uydurma cevap üretiyordu.
+
+**Kök neden:** Bu skorla çözülebilecek bir problem değil. 29 soruluk etiketli
+probe setiyle ölçüldü — içeriksiz sorguların skor aralığı (0.326–0.409) meşru
+soruların aralığıyla (0.325–0.557) **iç içe**. Eşiği yükseltmek sadece gerçek
+soruları kesiyor.
+
+**Denenen ve çürüyen hipotez:** z-skoru (sorgunun kendi dağılımına göre normalize
+edilmiş tepe). Gruplar z ekseninde de çakıştı; `z ≥ 2.0` kuralı 11 alakasız
+sorgunun geçmesine izin verdi. Terk edildi.
+
+**Çözüm — iki ayrı kapı:**
+
+1. **İçerik kelimesi kapısı**: durak sözcükler atılınca geriye kelime kalmıyorsa
+   sorgu bir konu belirtmiyordur. Ölçümde tam ayırım: içeriksiz sorguların
+   *hepsi* 0, alakalı sorguların *hepsi* ≥3. Bağlam varsa ("açıkla" bir cevabın
+   ardından) önceki turun kayıtlarına dönülür, yoksa kullanıcıdan konu istenir.
+2. **Hibrit skor**: `kosinüs + 0.30 × sözcüksel_kapsama`. Sorular Türkçe, CVE
+   metinleri İngilizce; ama özel adlar ve teknik terimler iki dilde de aynı
+   yazılıyor (Apache, Lazarus, phishing, SOC). Ölçümde sözcüksel skor alakasız ve
+   içeriksiz sorguların **hepsinde tam 0.000** — yanlış alarm üretmeyen tek yönlü
+   bir kanıt.
+
+**Sonuç:** toplam hata 7'den 2'ye indi, yanlış geçen sıfırlandı. Yan fayda:
+README'de belgelenmiş yanlış negatif de düzeldi ("Apache zafiyetleri neler?"
+0.368 → 0.462).
+
+`MIN_SCORE` 0.40 → 0.42 yapıldı. Bu bir **değer yargısı**: önceki tercih recall
+öncelikliydi, artık yanlış-geçen-sıfır tercih ediliyor. Gerekçe canlı kullanımdan
+geldi — yanlış geçen bir sorgu, kendinden emin tonda uydurma cevap *ve sahte
+kaynak listesi* üretti. Bir güvenlik asistanında bu reddedilmekten zararlı.
+
+### 3. `RepetitionGuard`'ın kör noktası kapatıldı
+
+Model karşılaştırma koşumu yeni bir vaka ortaya çıkardı: model cümleyi **hiç
+bitirmeden** aynı öbeği yineliyordu ("bir sonucu vermesi yoluyla" × 27). Cümle
+imzası noktalamaya dayandığı için guard tamamen kör kaldı ve üretim token
+limitine kadar sürdü (1139 karakter, 18.2 saniye).
+
+Kelime 3-gram sayacı eklendi (bir 3-gram 5 kez görülünce kesilir). Kötü vaka
+1139 → 573 karakter, en kötü tekrar 27 → 5; **sağlıklı 4 cevap byte düzeyinde
+değişmedi** (aşırı kırpma yok).
+
+### 4. Model değiştirildi: `qwen2.5-1.5b` → `qwen3-4b`
+
+Dört model aynı RAG bağlamında ölçüldü (`scripts/eval_models.py`).
+
+**README'nin `phi-3.5-mini` önerisi test edilmemiş bir tahmindi ve yanlış çıktı**
+— hem 4.4 kat yavaş hem en kötü Türkçe ("web surreyyle", "yönetileştikçe
+yönetileştikçe yalnızlık zedelerini"). Phi ailesi İngilizce ağırlıklı;
+parametre sayısı tek başına Türkçe kalitesini belirlemiyor.
+
+**Ölçüm tuzağı:** Qwen3 hibrit reasoning modeli, varsayılan olarak `<think>`
+bloğu üretiyor. Varsayılan modda `qwen3-1.7b` token bütçesinin tamamını düşünmeye
+harcayıp `</think>`'i hiç kapatmadı — 35 saniyede **sıfır karakter** cevap.
+Ölçmeden karşılaştırılsaydı Qwen3 ailesi "tamamen bozuk" görünürdü, yanlış
+sebeple. `rag_core` artık model ailesine bakıp otomatik `/no_think` uyguluyor ve
+bloğu akıştan ayıklıyor.
+
+**Çürüyen hipotez 2:** "Süre prefill'den geliyorsa `TOP_K`'yi düşürmek işe
+yarar." Prompt %11 kısaldı, süre yalnızca %4 düştü — prefill'in büyük bir sabit
+bileşeni var. Bedava kazanç yine de çıktı: `TOP_K=2` ile tekrar tamamen bitti
+(distinct-3 = 1.000), o yüzden korundu.
+
+### 5. Test seti eklendi (110 test)
+
+Proje planının Faz 3 milestone'u: cevaplanabilir / cevaplanamaz / uç durum
+soruları ve sonuçları. `tests/test_retrieval.py` bu tabloyu içeriyor.
+
+Testler maliyete göre işaretli: `@pytest.mark.db` ve `@pytest.mark.model`. Koşul
+sağlanmıyorsa **atlanır, başarısız olmaz** — modelleri indirmemiş biri de
+`pytest -m "not model"` ile birim testlerini çalıştırabilir.
+
+---
+
+## AÇIK SORUNLAR
+
+### S1 — İlk soruda ~120 saniye bekleme  (öncelik: yüksek, çözümü kolay)
+
+**Gözlem (kullanıcı, gerçek kullanım):** sayfa açıldıktan sonraki ilk soruda
+cevap ~120 saniye sonra başlıyor.
+
+**Sebep:** modeller *tembel* yükleniyor — sayfa açılışı bloke olmasın diye
+bilinçli olarak öyle yapıldı (`server.py`, `/api/meta` model yüklemez). Ama bu,
+maliyeti ilk soruya erteliyor:
+
+```
+ilk soru = model yükleme (~60-90 sn, qwen3-4b 2.7 GB) + prefill (~22 sn) ≈ 120 sn
+sonraki sorular = prefill (~22 sn)                                       ≈  32 sn
+```
+
+Ölçümlerimin hepsi **ısınmış** durumdaydı, o yüzden bu farkı yakalayamadım.
+
+**Çözüm (yapılmadı):** sunucu açılışında modelleri arka plan iş parçacığında
+yükle. Sayfa yine anında açılır, kullanıcı okurken/yazarken model ısınır, ilk
+soru 120 yerine ~32 saniye sürer. FastAPI `lifespan` içinde bir thread yeter.
+Arayüz de "modeller hazırlanıyor" durumunu `/api/meta` üzerinden gösterebilir.
+
+### S2 — Cevap "harf harf" yavaş yazılıyor  (öncelik: orta, çözümü zor)
+
+**Gözlem:** cevap başladıktan sonra metin çok yavaş beliriyor.
+
+**Sebep: bu bir arayüz hatası değil, modelin gerçek üretim hızı.** Ölçüldü:
+
+| Model | Üretim hızı | Kullanıcının gördüğü |
+|---|---|---|
+| `qwen2.5-1.5b` (eski) | ~32 token/sn | akıcı |
+| `qwen3-4b` (şimdiki) | **~6.5 token/sn** | ~20 karakter/sn — harf harf |
+
+Frontend `requestAnimationFrame` ile toplama yapıyor ama saniyede 6.5 token,
+saniyede 60 kareden yavaş olduğu için toplama devreye bile girmiyor. Yapacak bir
+optimizasyon yok; sorun CPU üzerinde 4B parametreli modelin decode hızı.
+
+**Seçenekler:**
+- **Kabul et** — kalite bu bedelle geldi, bilinçli tercihti.
+- **Denenmemiş orta yol:** `qwen3.5-2b-text` (1464 MB). Qwen3 kuşağı ama 2B.
+  Katalogda var, hiç ölçülmedi. `python scripts/eval_models.py --models
+  qwen2.5-1.5b qwen3.5-2b-text qwen3-4b` ile 10 dakikada ölçülür.
+- **Geri dön:** `.env` içinde `MODEL_NAME=qwen2.5-1.5b` + `TOP_K=3`. Kod
+  değişikliği gerekmez; `/no_think` mantığı model ailesine göre otomatik.
+
+### S3 — Veritabanında yalnızca `CRITICAL` severity var
+
+Severity filtresi tek seçenekle işlevsiz. README'nin kurulum adımı zaten en az
+iki seviye çekmeyi öneriyor:
+
+```bash
+python scripts/fetch_nvd.py --severity CRITICAL HIGH --per-severity 50
+python scripts/ingest_data.py
+```
+
+### S4 — `app.py` (Streamlit) bakımsız
+
+Silinmedi ama `requirements.txt` içinde `streamlit` yok. Çalıştırmak için ayrıca
+kurmak gerekir. Silinip silinmeyeceğine karar verilmedi.
+
+---
+
+## Yapılmayanlar (plan gereği kalan)
+
+- **Sunum / demo hazırlığı** — proje planının Hafta 6 maddesi. Tek kalan plan
+  teslimatı.
+
+---
+
+## Disk durumu
+
+Model önbelleği `C:\Users\berat\.cybersec-rag-assistant\` altında **8.91 GB**:
+
+| Model | Boyut | Durum |
+|---|---|---|
+| `qwen3-embedding-0.6b` | 511 MB | kullanılıyor |
+| `qwen3-4b` | 2763 MB | kullanılıyor |
+| `qwen2.5-1.5b` | 1842 MB | geri dönüş seçeneği |
+| `qwen3-1.7b` | 1355 MB | deney artığı |
+| `phi-3.5-mini` | 2648 MB | deney artığı |
+
+Deney artıkları (4.0 GB) silinebilir; gerekirse
+`python scripts/download_models.py <alias>` ile tek tek geri iner.
+
+---
+
+## Nereden devam edilir
+
+1. **S1'i çöz** — en yüksek fayda/emek oranı. İlk soru 120 → 32 saniyeye iner.
+2. **S3'ü çöz** — tek komut, severity filtresi anlamlı hale gelir.
+3. `qwen3.5-2b-text`'i ölç (S2) — hız/kalite arasında ara nokta var mı?
+4. Sunum hazırlığı.
