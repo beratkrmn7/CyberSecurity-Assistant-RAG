@@ -1,21 +1,23 @@
 # Python
 venv/
-__pycache__/
-*.pyc
-*.pyo
-*.pyd
-.Python
 env/
+__pycache__/
+*.py[cod]
+.Python
 pip-log.txt
 pip-delete-this-directory.txt
 
-# Jupyter Notebook
+# Test / araç önbellekleri
+.pytest_cache/
 .ipynb_checkpoints
 
-venv/
+# Yerel yapılandırma
 .env
+
+# Üretilen veri (scripts/ ile yeniden oluşturulur)
 *.db
 data/cve_sample.json
 data/reports/*.pdf
-__pycache__/
-*.pyc
+
+# Model karşılaştırma deneyinin ara dosyaları
+.eval-tmp/

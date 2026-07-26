@@ -8,9 +8,11 @@ içinde tutulduğu için bu önbellek Streamlit'in her rerun'ında da korunur.
 """
 
 import json
+import math
 import os
 import re
 import sqlite3
+import time
 from collections import Counter
 
 import numpy as np
@@ -22,14 +24,17 @@ from src.chunking import chunk_pdf
 load_dotenv()
 
 DB_PATH = os.getenv("DB_PATH", "knowledge_base.db")
-MODEL_NAME = os.getenv("MODEL_NAME", "qwen2.5-1.5b")
+MODEL_NAME = os.getenv("MODEL_NAME", "qwen3-4b")
 EMBED_MODEL = os.getenv("EMBED_MODEL", "qwen3-embedding-0.6b")
 APP_NAME = os.getenv("APP_NAME", "cybersec-rag-assistant")
-TOP_K = int(os.getenv("TOP_K", 3))
+# TOP_K=2 mevcut model (qwen3-4b) için ölçümle seçildi: tekrar tamamen bitiyor
+# (distinct-3 = 1.000) ve cevaplar kısalıyor. Eski qwen2.5-1.5b için TOP_K=3
+# gerekiyordu — o modelin tekrar döngüsünü azaltmak içindi.
+TOP_K = int(os.getenv("TOP_K", 2))
 
-# Ölçümle seçildi (bkz. README "Değerlendirme"): 600 token + TOP_K=2 ile 3
-# soruda 3'ünde model kendini tekrar eden bir döngüye girdi; 400 token + TOP_K=3
-# ile bu 3'te 1'e indi. Daha fazla bağlam + daha az üretim payı = daha az döngü.
+# MAX_TOKENS ölçümle seçildi (bkz. README "Değerlendirme"): 600 token + TOP_K=2
+# ile eski model 3 soruda 3'ünde tekrar döngüsüne girdi; 400 token ile 3'te 1'e
+# indi. qwen3-4b bu limite zaten hiç dayanmıyor (ortalama ~55 token üretiyor).
 MAX_TOKENS = int(os.getenv("MAX_TOKENS", 400))
 TEMPERATURE = float(os.getenv("TEMPERATURE", 0.3))
 
@@ -44,14 +49,145 @@ def _optional_float(name):
 FREQUENCY_PENALTY = _optional_float("FREQUENCY_PENALTY")
 PRESENCE_PENALTY = _optional_float("PRESENCE_PENALTY")
 
-# Bir chunk'ın "ilgili" sayılması için gereken en düşük kosinüs benzerliği.
-# 14 soruluk bir probe setiyle ölçüldü (bkz. README "Değerlendirme"):
-#   alakalı sorular   -> 0.406 .. 0.604
-#   alakasız sorular  -> 0.209 .. 0.414
-# Dağılımlar hafifçe çakıştığı için kusursuz ayrım yok. 0.40 recall'ı
-# önceliyor: gerçek soruyu reddetmemeyi, zayıf bağlamla cevap vermeye tercih
-# ediyoruz; system prompt'taki "bilgi yoksa söyle" talimatı ikinci savunma hattı.
-MIN_SCORE = float(os.getenv("MIN_SCORE", 0.40))
+# Bir chunk'ın "ilgili" sayılması için gereken en düşük *birleşik* skor.
+# 30 soruluk etiketli probe setiyle ölçüldü (bkz. README "Değerlendirme" ve
+# `scripts/eval_retrieval.py` / `scripts/eval_hybrid.py`). Saf kosinüsle
+# alakalı ve alakasız gruplar ciddi biçimde çakışıyordu; hibrit skorla
+# β=0.30 / eşik=0.42 yanlış geçen sayısını sıfıra indiriyor.
+MIN_SCORE = float(os.getenv("MIN_SCORE", 0.42))
+
+# Sözcüksel skorun birleşik skora katkı ağırlığı. 0 verilirse sistem saf
+# semantik aramaya döner (eski davranış).
+HYBRID_BETA = float(os.getenv("HYBRID_BETA", 0.30))
+
+# Akışta arayüze kaç karakterde bir / kaç saniyede bir güncelleme gönderilecek.
+# Model ~32 token/sn üretiyor; her token'ı ayrı ayrı basmak Streamlit'te 400
+# ayrı render demek ve cevap "harf harf sürünüyor" gibi görünüyor. Parçaları
+# birleştirmek hem akış hissini korur hem render maliyetini düşürür.
+STREAM_BATCH_CHARS = int(os.getenv("STREAM_BATCH_CHARS", 80))
+STREAM_BATCH_SECONDS = float(os.getenv("STREAM_BATCH_SECONDS", 0.2))
+
+
+# ── Metin normalizasyonu ─────────────────────────────────────────
+# Türkçe karakterleri ASCII karşılıklarına indirger. Kullanıcılar "bunları"
+# yerine "bunlari" da yazıyor; eşleştirmeyi iki yazımda da çalıştırmak için
+# hem sözlük hem gelen soru aynı biçime normalize edilir.
+_TR_MAP = str.maketrans("ıİşŞğĞüÜöÖçÇâÂî", "iissgguuooccaai")
+
+
+def _normalize(text):
+    return text.translate(_TR_MAP).lower()
+
+
+def _tokens(text):
+    """Normalize edilmiş alfanümerik kelimeler."""
+    return re.findall(r"[a-z0-9]+", _normalize(text))
+
+
+# Tek başına konu taşımayan sözcükler. Kapsamlı bir Türkçe durak sözcük listesi
+# değil; amacı "bu sorgu bir konu belirtiyor mu" sorusuna yaklaşık cevap vermek.
+# Alan terimleri (zafiyet, CVE, saldırı ...) bilinçli olarak listede yok —
+# onlar içerik sayılmalı.
+STOPWORDS = {
+    "cevap", "ver", "verir", "misin", "musun", "lutfen",
+    # "acikla" emir kipi (içeriksiz), "aciklar/aciklari" ise alan terimi
+    # ("güvenlik açıkları") — farklı yüzey biçimleri, karıştırılmamalı.
+    "anlat", "anlatir", "acikla", "detaylandir",
+    "bilgi", "soyle", "bana", "bir", "sey",
+    "nasilsin", "selam", "merhaba", "gunaydin",
+    "tamam", "olur", "evet", "hayir", "test", "deneme",
+    "devam", "et", "ediyor", "peki", "hadi", "haydi",
+    "ne", "var", "yok", "kim", "hangi", "neden", "nasil",
+    "bu", "su", "o", "bunu", "sunu", "onu", "bunlar", "bunlari",
+    "ve", "veya", "ile", "icin", "gibi", "daha", "cok",
+    "mi", "mu", "de", "da", "ki",
+}
+
+
+def content_words(text):
+    """Durak sözcükler atıldıktan sonra kalan kelimeler.
+
+    Boş dönmesi, sorgunun hiçbir konu belirtmediği anlamına gelir ("cevap ver",
+    "nasılsın", "açıkla"). Bu tür sorgular benzerlik eşiğiyle elenemiyor:
+    ölçümde 10 içeriksiz sorgunun en iyi skorları 0.326-0.409 aralığındaydı,
+    yani meşru soruların aralığıyla iç içe. Bkz. README "Değerlendirme".
+    """
+    return [w for w in _tokens(text) if w not in STOPWORDS and len(w) > 1]
+
+
+# ── Sözcüksel (lexical) sinyal ───────────────────────────────────
+# Sorular Türkçe, CVE metinleri İngilizce olduğu için embedding tek başına
+# zayıf kalıyor. Ama dil farkına rağmen birebir eşleşen kelimeler var: özel
+# adlar ve teknik terimler (Apache, Windows, Lazarus, phishing, SOC, buffer
+# overflow, CVE). "Mercimek" ise hiçbir chunk'ta geçmiyor. Ölçümde sözcüksel
+# skor alakasız ve içeriksiz sorguların *hepsinde* tam 0.000 çıktı, yani
+# yanlış alarm üretmeyen tek yönlü bir kanıt.
+
+# Türkçe ekler yüzünden tam eşleşme yetersiz ("zafiyetleri" vs "zafiyet").
+# İki kelimeden biri diğerinin ön eki ise ve ortak ön ek en az bu kadar uzunsa
+# kısmi eşleşme sayılır. Kısa tutulursa alakasız kelimeler eşleşmeye başlar.
+_MIN_PREFIX = 4
+_PARTIAL_WEIGHT = 0.7
+
+_lexical_index = None
+
+
+def _get_lexical_index():
+    """(chunk token kümeleri, IDF sözlüğü) — vektör önbelleğiyle birlikte düşer."""
+    global _lexical_index
+    if _lexical_index is not None:
+        return _lexical_index
+
+    rows = load_all_embeddings()
+    chunk_tokens = [set(_tokens(r[3])) for r in rows]
+    n = len(chunk_tokens)
+
+    df = Counter()
+    for toks in chunk_tokens:
+        df.update(toks)
+
+    # Düzgünleştirilmiş IDF: her chunk'ta geçen kelime ~1, nadir kelime yüksek.
+    idf = {t: math.log((n + 1) / (c + 1)) + 1 for t, c in df.items()}
+
+    _lexical_index = (chunk_tokens, idf)
+    return _lexical_index
+
+
+def lexical_scores(query, row_indices=None):
+    """Sorgunun her chunk'a IDF ağırlıklı sözcüksel kapsamasını [0,1] döndürür.
+
+    `row_indices` verilirse yalnızca o satırlar için hesaplanır (metadata
+    filtresi uygulanmış aday kümesi). IDF her zaman korpusun tamamından gelir;
+    filtrelenmiş alt kümeden hesaplansaydı aynı sorgu farklı filtrelerde farklı
+    skor alırdı.
+    """
+    chunk_tokens, idf = _get_lexical_index()
+    indices = list(range(len(chunk_tokens))) if row_indices is None else list(row_indices)
+
+    q_terms = content_words(query)
+    if not q_terms:
+        return np.zeros(len(indices), dtype=np.float32)
+
+    # Korpusta hiç geçmeyen sorgu kelimeleri için ortalama IDF varsayılır;
+    # 0 verilseydi payda küçülüp kalan kelimelerin katkısı şişerdi.
+    default_idf = (sum(idf.values()) / len(idf)) if idf else 1.0
+    weights = [idf.get(t, default_idf) for t in q_terms]
+    total = sum(weights)
+
+    out = np.zeros(len(indices), dtype=np.float32)
+    for out_i, row_i in enumerate(indices):
+        toks = chunk_tokens[row_i]
+        matched = 0.0
+        for term, w in zip(q_terms, weights):
+            if term in toks:
+                matched += w
+            elif len(term) >= _MIN_PREFIX and any(
+                t.startswith(term[:_MIN_PREFIX]) and (t.startswith(term) or term.startswith(t))
+                for t in toks
+            ):
+                matched += w * _PARTIAL_WEIGHT
+        out[out_i] = matched / total
+    return out
 
 
 class ModelNotReadyError(RuntimeError):
@@ -66,6 +202,21 @@ class ModelNotReadyError(RuntimeError):
 _clients = None
 
 
+def get_manager():
+    """Foundry Local yöneticisini döndürür. Model **yüklemez**.
+
+    Ayrı bir fonksiyon çünkü katalogla konuşmak (model var mı, diskte mi)
+    modelleri belleğe almayı gerektirmiyor — oysa yükleme dakikalar sürüyor.
+    """
+    config = Configuration(app_name=APP_NAME)
+    try:
+        FoundryLocalManager.initialize(config)
+    except Exception:
+        # Zaten initialize edilmişse SDK hata atar; bu durum sorun değil.
+        pass
+    return FoundryLocalManager.instance
+
+
 def get_manager_and_clients():
     """Foundry Local yöneticisini ve chat/embedding istemcilerini döndürür.
 
@@ -75,13 +226,7 @@ def get_manager_and_clients():
     if _clients is not None:
         return _clients
 
-    config = Configuration(app_name=APP_NAME)
-    try:
-        FoundryLocalManager.initialize(config)
-    except Exception:
-        # Zaten initialize edilmişse SDK hata atar; bu durum sorun değil.
-        pass
-    manager = FoundryLocalManager.instance
+    manager = get_manager()
 
     embed_client = _load_client(manager, EMBED_MODEL, "embedding")
     chat_client = _load_client(manager, MODEL_NAME, "chat")
@@ -112,12 +257,7 @@ def _load_client(manager, alias, kind):
 
 def models_ready():
     """Her iki modelin de diskte olup olmadığını yükleme yapmadan kontrol eder."""
-    config = Configuration(app_name=APP_NAME)
-    try:
-        FoundryLocalManager.initialize(config)
-    except Exception:
-        pass
-    manager = FoundryLocalManager.instance
+    manager = get_manager()
     missing = []
     for alias in (EMBED_MODEL, MODEL_NAME):
         try:
@@ -164,8 +304,11 @@ def load_all_embeddings():
 
 def invalidate_embeddings_cache():
     """Veritabanına yeni chunk eklendikten sonra çağrılmalıdır."""
-    global _embeddings_cache
+    global _embeddings_cache, _lexical_index
     _embeddings_cache = None
+    # Sözcüksel indeks aynı satırlardan türetiliyor; birlikte düşmeli, yoksa
+    # yeni eklenen PDF sözcüksel aramada görünmez ve IDF eski korpusu yansıtır.
+    _lexical_index = None
 
 
 def get_available_severities():
@@ -196,29 +339,41 @@ def get_top_chunks(query, top_k=TOP_K, severities=None, sources=None, min_score=
     Saf semantik arama "severity'si CRITICAL olanlar" gibi kategorik kısıtları
     kendi başına uygulayamadığı için bu filtreler gerekli.
 
-    `min_score` verilirse bu benzerliğin altındaki chunk'lar atılır. Varsayılan
+    Skor **hibrittir**: kosinüs benzerliği + `HYBRID_BETA` × sözcüksel kapsama.
+    Saf kosinüs, Türkçe soru / İngilizce doküman çiftinde alakalı ve alakasız
+    sorguları ayıramıyordu (ölçüm: README "Değerlendirme"). Sözcüksel terim
+    örtüşmesi bu boşluğu dolduruyor.
+
+    `min_score` verilirse bu skorun altındaki chunk'lar atılır. Varsayılan
     None: fonksiyon saf bir sıralayıcı olarak kalır, eşiği çağıran uygular.
     """
-    rows = load_all_embeddings()
-    if severities:
-        rows = [r for r in rows if r[2] in severities]
-    if sources:
-        rows = [r for r in rows if r[0] in sources]
-    if not rows:
+    all_rows = load_all_embeddings()
+
+    # Filtrelenmiş satırları kopyalamak yerine indekslerini tutuyoruz: sözcüksel
+    # indeks korpusun tamamı üzerinde kurulu, eşleştirmek için özgün konum lazım.
+    indices = [
+        i
+        for i, r in enumerate(all_rows)
+        if (not severities or r[2] in severities) and (not sources or r[0] in sources)
+    ]
+    if not indices:
         return []
 
     query_emb = embed_text(query)
-    chunk_matrix = np.stack([r[4] for r in rows])
+    chunk_matrix = np.stack([all_rows[i][4] for i in indices])
     scores = chunk_matrix @ query_emb
 
-    top_idx = np.argsort(scores)[::-1][:top_k]
+    if HYBRID_BETA:
+        scores = scores + HYBRID_BETA * lexical_scores(query, indices)
+
+    order = np.argsort(scores)[::-1][:top_k]
 
     results = []
-    for i in top_idx:
-        score = float(scores[i])
+    for j in order:
+        score = float(scores[j])
         if min_score is not None and score < min_score:
             continue
-        source, source_id, severity, chunk_text, _ = rows[i]
+        source, source_id, severity, chunk_text, _ = all_rows[indices[j]]
         results.append((score, source, source_id, severity, chunk_text))
     return results
 
@@ -259,32 +414,82 @@ SYSTEM_PROMPT = """Sen siber güvenlik asistanısın. Görevin, verilen bağlam 
 - İngilizce teknik terimleri (Zero-Day, Payload, Compromised, Vulnerability, Exploit, Phishing, Malware vb.) ASLA kelime kelime Türkçeye çevirmeye çalışma, teknik terimleri orijinal İngilizce haliyle bırak.
 - Cümleleri kurarken sürekli aynı kelimeleri tekrar etmekten kaçın.
 - Anlamsız çeviriler yapma ('malicious' için 'zararlı', 'compromised' için 'ele geçirilmiş' kullan).
-- Eğer aranan bilgi bağlamda yoksa uydurma, bilgi bulunmadığını söyle."""
+- Eğer aranan bilgi bağlamda yoksa uydurma, bilgi bulunmadığını söyle.
+- KISA VE ÖZ yaz: en fazla 4-5 cümle. Aynı bilgiyi farklı kelimelerle yeniden anlatma,
+  gereksiz giriş ve sonuç cümlesi ekleme. Soruyu doğrudan cevapla."""
 
 
 TRUNCATION_NOTE = "\n\n_(Cevap, model kendini tekrar etmeye başladığı için kısaltıldı.)_"
 
 
 class RepetitionGuard:
-    """Akan metni cümle cümle izler ve model kendini tekrar edince haber verir.
+    """Akan metni izler ve model kendini tekrar etmeye başlayınca haber verir.
 
-    1.5B model, İngilizce bağlamdan Türkçe cevap üretirken zaman zaman aynı
-    cümleyi token limiti dolana kadar tekrarlıyor. MAX_TOKENS ve TOP_K ayarları
-    bunun sıklığını azalttı ama bitirmedi (bkz. README). Her cümlenin ilk
-    `signature_words` kelimesi imza olarak alınır; aynı imza ikinci kez
-    görüldüğünde `feed()` True döner ve üretim orada kesilir.
+    1.5B model, İngilizce bağlamdan Türkçe cevap üretirken zaman zaman kendini
+    token limiti dolana kadar tekrarlıyor. MAX_TOKENS ve TOP_K ayarları bunun
+    sıklığını azalttı ama bitirmedi (bkz. README).
+
+    **İki ayrı döngü biçimi var ve tek bir ölçüt ikisini birden yakalamıyor:**
+
+    1. *Cümle döngüsü* — aynı cümle tekrar tekrar kuruluyor. Her cümlenin ilk
+       `signature_words` kelimesi imza olarak alınır; aynı imza ikinci kez
+       görüldüğünde yakalanır.
+    2. *Cümle içi öbek döngüsü* — cümle hiç bitmeden aynı öbek üst üste
+       yineleniyor: "...bir sonucu vermesi yoluyla, bir sonucu vermesi yoluyla,
+       ..." (ölçülen gerçek vaka: 27 tekrar, 1139 karakter, 18.2 saniye).
+       Noktalama gelmediği için cümle imzası hiç hesaplanmıyor ve 1. ölçüt
+       tamamen kör kalıyor. Bu yüzden kelime `phrase_len`-gram'ları da sayılır;
+       bir n-gram `max_phrase_repeat` kez görülünce üretim kesilir.
+
+    Eşik ölçümle seçildi: sağlıklı cevaplarda en kötü 3-gram tekrarı 1-3,
+    döngüye girenlerde 5+ (bkz. README > Değerlendirme). 5 aradaki boşluğa
+    düşüyor.
 
     Streaming sırasında çalıştığı için döngüye giren cevaplarda kalan token'lar
     hiç beklenmez — hem çıktı temizlenir hem süre kısalır.
     """
 
-    def __init__(self, signature_words=6):
+    def __init__(self, signature_words=6, phrase_len=3, max_phrase_repeat=5):
         self.signature_words = signature_words
-        self._seen = Counter()
-        self._pending = ""
+        self.phrase_len = phrase_len
+        self.max_phrase_repeat = max_phrase_repeat
+
+        self._seen = Counter()       # cümle imzaları
+        self._pending = ""           # tamamlanmamış cümle
+        self._phrases = Counter()    # kelime n-gram'ları
+        self._words = []             # tamamlanmış kelimeler
+        self._word_tail = ""         # tamamlanmamış kelime
 
     def feed(self, text):
         """Yeni metin parçasını yutar. Tekrar başladıysa True döner."""
+        # Öbek döngüsü önce kontrol edilir: cümle bitmeden de tetiklenebilmeli.
+        if self._feed_phrases(text):
+            return True
+        return self._feed_sentences(text)
+
+    def _feed_phrases(self, text):
+        """Kelime n-gram'larını sayar; bir n-gram sınırı aşarsa True döner."""
+        self._word_tail += text
+        parts = re.split(r"\s+", self._word_tail)
+        # Son parça yarım bir kelime olabilir (akış kelime ortasında kesilebilir).
+        self._word_tail = parts.pop()
+
+        for raw in parts:
+            word = re.sub(r"\W+", "", raw.lower())
+            if not word:
+                continue
+            self._words.append(word)
+            if len(self._words) < self.phrase_len:
+                continue
+
+            gram = tuple(self._words[-self.phrase_len:])
+            self._phrases[gram] += 1
+            if self._phrases[gram] >= self.max_phrase_repeat:
+                return True
+        return False
+
+    def _feed_sentences(self, text):
+        """Cümle imzalarını sayar; aynı imza ikinci kez görülürse True döner."""
         self._pending += text
         parts = re.split(r"(?<=[.!?])\s+", self._pending)
         self._pending = parts.pop() if parts else ""
@@ -338,16 +543,6 @@ def build_search_query(question, chat_history=None, max_context_words=40):
 
     prev_short = " ".join(prev_user.split()[:max_context_words])
     return f"{prev_short} {question}"
-
-
-# Türkçe karakterleri ASCII karşılıklarına indirger. Kullanıcılar "bunları"
-# yerine "bunlari" da yazıyor; eşleştirmeyi iki yazımda da çalıştırmak için
-# hem sözlük hem gelen soru aynı biçime normalize edilir.
-_TR_MAP = str.maketrans("ıİşŞğĞüÜöÖçÇâÂî", "iissgguuooccaai")
-
-
-def _normalize(text):
-    return text.translate(_TR_MAP).lower()
 
 
 # Kendi başına ayakta duramayan, önceki soruya işaret eden sorularda geçen
@@ -412,42 +607,67 @@ def prepare_query(
             "below_threshold": False,
         }
 
-    ranked = retrieve_for_question(question, chat_history, severities, sources)
+    # ── İçeriksiz sorgu kapısı ───────────────────────────────────
+    # "cevap ver", "nasılsın", "açıkla" gibi sorgular hiçbir konu belirtmiyor.
+    # Bunları benzerlik eşiğiyle elemek mümkün değil: ölçümde 10 içeriksiz
+    # sorgunun en iyi skorları 0.326-0.409 aralığındaydı, yani meşru soruların
+    # aralığıyla iç içe. "cevap ver" 0.409 alıp eşiği sıyırıyor ve model
+    # alakasız CVE'lerle cevap uyduruyordu. İçerik kelimesi sayısı ise bu iki
+    # grubu tam olarak ayırıyor (içeriksiz: 0, alakalı: >=3).
+    if not content_words(question):
+        if previous_chunks:
+            # Bağlam varken "açıkla" meşru bir takip sorusudur — yeni arama
+            # yapmak yerine önceki turun kayıtlarına dönülür.
+            top_chunks = previous_chunks
+        else:
+            return {
+                "ready": False,
+                "answer": (
+                    "Bu soru bir konu belirtmiyor, bu yüzden neyi arayacağımı "
+                    "bilemiyorum. Bir zafiyet, ürün, tehdit grubu ya da saldırı "
+                    "türü belirtir misin? Örnek: *Apache'yi etkileyen kritik "
+                    "zafiyetler neler?*"
+                ),
+                "sources": [],
+                "below_threshold": False,
+            }
+    else:
+        ranked = retrieve_for_question(question, chat_history, severities, sources)
 
-    if not ranked:
-        return {
-            "ready": False,
-            "answer": "Seçilen filtrelere uyan kayıt bulunamadı. Filtreleri "
-            "genişletmeyi ya da `python scripts/ingest_data.py` ile veritabanını "
-            "oluşturmayı dene.",
-            "sources": [],
-            "below_threshold": False,
-        }
+        if not ranked:
+            return {
+                "ready": False,
+                "answer": "Seçilen filtrelere uyan kayıt bulunamadı. Filtreleri "
+                "genişletmeyi ya da `python scripts/ingest_data.py` ile veritabanını "
+                "oluşturmayı dene.",
+                "sources": [],
+                "below_threshold": False,
+            }
 
-    # Eşiğin altındaki sonuçlarla LLM'i hiç çağırmıyoruz: hem uydurma riskini
-    # kaynağında kesiyor hem de 15-20 saniyelik üretimi boşa harcamıyor.
-    top_chunks = [c for c in ranked if c[0] >= MIN_SCORE]
+        # Eşiğin altındaki sonuçlarla LLM'i hiç çağırmıyoruz: hem uydurma riskini
+        # kaynağında kesiyor hem de 15-20 saniyelik üretimi boşa harcamıyor.
+        top_chunks = [c for c in ranked if c[0] >= MIN_SCORE]
 
-    # "bunları detaylandır" gibi bir soru zaten önceki turda gösterilen
-    # kayıtları kastediyor. Genişletilmiş sorgu seyreltildiği için skoru eşiğin
-    # altına düşebiliyor (ölçülen vaka: 0.441 olan Apache sorusu "bunlari
-    # detaylandir" eklenince 0.382'ye iniyordu ve meşru bir takip sorusu
-    # reddediliyordu). Bu durumda önceki turun chunk'larına dönüyoruz.
-    if not top_chunks and previous_chunks and needs_context(question):
-        top_chunks = previous_chunks
+        # "bunları detaylandır" gibi bir soru zaten önceki turda gösterilen
+        # kayıtları kastediyor. Genişletilmiş sorgu seyreltildiği için skoru eşiğin
+        # altına düşebiliyor (ölçülen vaka: 0.441 olan Apache sorusu "bunlari
+        # detaylandir" eklenince 0.382'ye iniyordu ve meşru bir takip sorusu
+        # reddediliyordu). Bu durumda önceki turun chunk'larına dönüyoruz.
+        if not top_chunks and previous_chunks and needs_context(question):
+            top_chunks = previous_chunks
 
-    if not top_chunks:
-        return {
-            "ready": False,
-            "answer": (
-                "Bu soruyla ilgili bilgi veritabanında bulunamadı, bu yüzden cevap "
-                f"üretmiyorum. En yakın kaydın benzerlik skoru {ranked[0][0]:.3f}, "
-                f"eşik {MIN_SCORE:.2f}. Soruyu farklı ifade edebilir veya ilgili "
-                "raporu yükleyebilirsin."
-            ),
-            "sources": [],
-            "below_threshold": True,
-        }
+        if not top_chunks:
+            return {
+                "ready": False,
+                "answer": (
+                    "Bu soruyla ilgili bilgi veritabanında bulunamadı, bu yüzden cevap "
+                    f"üretmiyorum. En yakın kaydın skoru {ranked[0][0]:.3f}, "
+                    f"eşik {MIN_SCORE:.2f}. Soruyu farklı ifade edebilir veya ilgili "
+                    "raporu yükleyebilirsin."
+                ),
+                "sources": [],
+                "below_threshold": True,
+            }
 
     context, source_list = _build_context(top_chunks)
 
@@ -456,7 +676,7 @@ def prepare_query(
 
 Soru: {question}
 
-Lütfen bağlamdaki bilgilere dayanarak detaylı bir Türkçe yanıt ver."""
+Bağlamdaki bilgilere dayanarak kısa ve öz bir Türkçe yanıt ver (en fazla 4-5 cümle)."""
 
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]
     if chat_history:
@@ -489,6 +709,93 @@ def _apply_settings(chat_client):
         settings.presence_penalty = PRESENCE_PENALTY
 
 
+# ── Düşünme (reasoning) modu ─────────────────────────────────────
+# Qwen3 ailesi hibrit bir reasoning modeli: varsayılan olarak cevaptan önce
+# <think>...</think> bloğu üretir. Ölçüldü — varsayılan modda qwen3-1.7b,
+# MAX_TOKENS bütçesinin tamamını düşünmeye harcayıp </think>'i hiç kapatmadı:
+# 35 saniyede sıfır karakter cevap. /no_think işaretiyle aynı soru 14.9 saniyede
+# temiz bir cevap verdi (bkz. README > Model seçimi).
+#
+# /no_think verildiğinde bile model boş bir <think></think> bloğu üretiyor;
+# filtrelenmezse kullanıcı arayüzde ham etiketi görür.
+THINKING_MODEL_PREFIXES = ("qwen3",)
+
+_THINK_OPEN = "<think>"
+_THINK_CLOSE = "</think>"
+
+
+def uses_thinking(alias):
+    """Model, cevaptan önce <think> bloğu üreten bir aileden mi?"""
+    return bool(alias) and alias.startswith(THINKING_MODEL_PREFIXES)
+
+
+def _disable_thinking(messages):
+    """Son kullanıcı mesajına Qwen3'ün düşünme modunu kapatan işareti ekler."""
+    out = [dict(m) for m in messages]
+    out[-1]["content"] += " /no_think"
+    return out
+
+
+def _without_thinking(deltas):
+    """Akışın başındaki <think>...</think> bloğunu ayıklar.
+
+    Akış parça parça geldiği için baştaki birkaç parça biriktirilip metnin
+    <think> ile başlayıp başlamadığına karar veriliyor; karar verilince kalan
+    akış olduğu gibi geçiriliyor. Blok hiç kapanmazsa (düşünme token bütçesini
+    doldurmuşsa) hiçbir şey yayınlanmaz — ortada cevap yok demektir ve uydurma
+    bir gövde üretmiyoruz.
+    """
+    deltas = iter(deltas)
+
+    head = ""
+    for delta in deltas:
+        head += delta
+        probe = head.lstrip()
+
+        if probe.startswith(_THINK_OPEN):
+            close = head.find(_THINK_CLOSE)
+            if close == -1:
+                continue  # blok sürüyor
+            piece = head[close + len(_THINK_CLOSE):]
+            break
+
+        if len(probe) >= len(_THINK_OPEN):
+            piece = head  # <think> ile başlamıyor
+            break
+    else:
+        # Akış karar verilmeden bitti.
+        if head and not head.lstrip().startswith(_THINK_OPEN):
+            yield head
+        return
+
+    # Blok ile cevap arasındaki boşluk yutulur; ilk gerçek içerikten sonra akış
+    # olduğu gibi geçirilir. Yutulmazsa arayüzde cevap boş satırla başlıyor.
+    started = False
+    while True:
+        if not started:
+            piece = piece.lstrip()
+            if piece:
+                started = True
+                yield piece
+        elif piece:
+            yield piece
+
+        try:
+            piece = next(deltas)
+        except StopIteration:
+            return
+
+
+def _raw_deltas(chat_client, messages):
+    """SDK'nın akış parçalarını düz metin parçalarına indirger."""
+    for chunk in chat_client.complete_streaming_chat(messages):
+        if not chunk.choices:
+            continue
+        delta = chunk.choices[0].delta.content
+        if delta:
+            yield delta
+
+
 def _describe_error(e):
     """Hata mesajını uydurmadan, gerçek tipiyle birlikte raporlar."""
     return (
@@ -500,31 +807,82 @@ def _describe_error(e):
     )
 
 
-def stream_completion(messages):
+def load_chat_client(alias):
+    """Belirli bir modelin sohbet istemcisini yükler (global önbelleği bozmadan).
+
+    `MODEL_NAME` dışında bir modelle üretim yapmak için — model karşılaştırma
+    deneyleri (`scripts/eval_models.py`) bunu kullanıyor. Normal akış hâlâ
+    `get_manager_and_clients()` üzerinden önbellekli istemciyi alır.
+
+    Embedding modelini yüklemez: karşılaştırma betiği retrieval'i bir kez yapıp
+    hazır prompt'ları alt süreçlere geçiriyor, orada yalnızca sohbet modeli lazım.
+    """
+    return _load_client(get_manager(), alias, "chat")
+
+
+def stream_completion(messages, chat_client=None, model_name=None):
     """Cevabı parça parça üretir; model kendini tekrar etmeye başlarsa erken durur.
 
-    Streaming'in iki faydası var: kullanıcı ilk kelimeleri ~7 saniyede görür
-    (tamamını beklemek ~20 saniye), ve döngüye giren cevaplarda üretimi
+    Streaming'in iki faydası var: kullanıcı ilk kelimeleri birkaç saniyede görür
+    (tamamını beklemek çok daha uzun), ve döngüye giren cevaplarda üretimi
     tüketmeyi bırakarak beklemeyi kısaltırız.
+
+    `chat_client` verilmezse `MODEL_NAME` modelinin önbellekli istemcisi
+    kullanılır. Farklı bir modelle karşılaştırma yapmak için `load_chat_client()`
+    ile alınan istemci ve o modelin `model_name`'i geçilebilir — düşünme modu
+    kararı bu ada bakılarak veriliyor.
     """
-    _, chat_client, _ = get_manager_and_clients()
+    if chat_client is None:
+        _, chat_client, _ = get_manager_and_clients()
+        model_name = model_name or MODEL_NAME
     _apply_settings(chat_client)
+
+    thinking = uses_thinking(model_name)
+    if thinking:
+        messages = _disable_thinking(messages)
 
     guard = RepetitionGuard()
     try:
-        for chunk in chat_client.complete_streaming_chat(messages):
-            if not chunk.choices:
-                continue
-            delta = chunk.choices[0].delta.content
-            if not delta:
-                continue
+        deltas = _raw_deltas(chat_client, messages)
+        if thinking:
+            deltas = _without_thinking(deltas)
 
+        for delta in deltas:
             yield delta
+            # Guard filtrelenmiş metni görür: düşünme içeriği tekrar sayımına
+            # karışmamalı.
             if guard.feed(delta):
                 yield TRUNCATION_NOTE
                 return
     except Exception as e:
         yield f"\n\n{_describe_error(e)}"
+
+
+def batch_stream(deltas, min_chars=None, max_delay=None):
+    """Token parçalarını birleştirip daha az sayıda, daha büyük güncelleme üretir.
+
+    Arayüz her güncellemede biriken metnin tamamını yeniden render ettiği için
+    tek tek token yollamak metin uzadıkça pahalılaşıyor ve cevap sürünüyor gibi
+    görünüyor. Burada parçalar `min_chars` karaktere ulaşana ya da `max_delay`
+    saniye geçene kadar bekletilip tek seferde veriliyor: akış hissi korunur,
+    render sayısı ~5 kat azalır.
+    """
+    min_chars = STREAM_BATCH_CHARS if min_chars is None else min_chars
+    max_delay = STREAM_BATCH_SECONDS if max_delay is None else max_delay
+
+    buffer = ""
+    last_flush = time.monotonic()
+
+    for delta in deltas:
+        buffer += delta
+        now = time.monotonic()
+        if len(buffer) >= min_chars or (now - last_flush) >= max_delay:
+            yield buffer
+            buffer = ""
+            last_flush = now
+
+    if buffer:
+        yield buffer
 
 
 def answer_query(
