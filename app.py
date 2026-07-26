@@ -4,6 +4,7 @@ import streamlit as st
 
 from src.rag_core import (
     ModelNotReadyError,
+    batch_stream,
     get_available_severities,
     get_available_sources,
     get_manager_and_clients,
@@ -83,6 +84,12 @@ with st.sidebar:
     st.markdown("---")
     st.header("Ayarlar")
     show_sources = st.toggle("Kaynakları göster", value=True)
+    stream_output = st.toggle(
+        "Cevabı akış halinde göster",
+        value=True,
+        help="Açıkken ilk kelimeler ~6 sn'de görünür. Kapalıyken cevap tamamlanınca "
+        "tek seferde gelir — bekleme aynı, ama yazılışını izlemezsin.",
+    )
 
     st.markdown("---")
     st.markdown("**Örnek sorular:**")
@@ -128,9 +135,17 @@ if query:
         if prepared["ready"]:
             # Takip sorusu eşiğin altına düşerse bu turun chunk'larına dönebilmek için sakla
             st.session_state["last_chunks"] = prepared["chunks"]
-            # Cevabı token token yaz: ilk kelimeler ~6 sn'de görünür, tamamını
-            # beklemek ~20 sn sürüyor. st.write_stream birleştirilmiş metni döndürür.
-            answer = st.write_stream(stream_completion(prepared["messages"]))
+            if stream_output:
+                # Akış halinde yaz: ilk kelimeler ~6 sn'de görünür. batch_stream
+                # token'ları toplayıp render sayısını düşürür, yoksa her token için
+                # tüm metin yeniden render edilip akış sürünüyor gibi görünüyor.
+                answer = st.write_stream(
+                    batch_stream(stream_completion(prepared["messages"]))
+                )
+            else:
+                with st.spinner("Cevap üretiliyor..."):
+                    answer = "".join(stream_completion(prepared["messages"])).strip()
+                st.write(answer)
         else:
             answer = prepared["answer"]
             st.write(answer)
