@@ -1,6 +1,13 @@
+# Çalışma zamanı
 foundry-local-sdk
-streamlit
+fastapi
+uvicorn
+python-multipart
 numpy
 python-dotenv
 requests
 PyPDF2
+
+# Test (pytest tests)
+pytest
+httpx

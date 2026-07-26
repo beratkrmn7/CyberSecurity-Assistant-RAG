@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Siber Güvenlik RAG Asistanı</title>
+  <!-- Tüm varlıklar yerel: uygulamanın çevrimdışı çalışması projenin temel
+       gereksinimi, bu yüzden CDN / harici font kullanılmıyor. -->
+  <link rel="stylesheet" href="/static/style.css">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🛡️</text></svg>">
+</head>
+<body>
+<div class="app">
+
+  <!-- ── Kenar çubuğu ─────────────────────────────────────── -->
+  <aside class="sidebar" id="sidebar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+          <path d="M12 2.5 4.5 5.8v5.7c0 4.6 3.1 8.9 7.5 10 4.4-1.1 7.5-5.4 7.5-10V5.8L12 2.5Z"/>
+          <path d="m8.8 11.9 2.3 2.3 4.3-4.5"/>
+        </svg>
+      </div>
+      <div class="brand-text">
+        <strong>Siber Güvenlik</strong>
+        <span>RAG Asistanı</span>
+      </div>
+    </div>
+
+    <div class="side-scroll">
+      <!-- Bilgi tabanına PDF ekleme -->
+      <section class="panel">
+        <h2 class="panel-title">Bilgi tabanı</h2>
+        <label class="dropzone" id="dropzone">
+          <input type="file" id="fileInput" accept="application/pdf,.pdf" hidden>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+            <path d="M12 16V4m0 0L7.5 8.5M12 4l4.5 4.5"/>
+            <path d="M4 15v3.5A1.5 1.5 0 0 0 5.5 20h13a1.5 1.5 0 0 0 1.5-1.5V15"/>
+          </svg>
+          <span class="dz-main">CTI raporu ekle</span>
+          <span class="dz-sub">PDF sürükle veya seç</span>
+        </label>
+        <div class="upload-state" id="uploadState" hidden></div>
+      </section>
+
+      <!-- Metadata filtreleri -->
+      <section class="panel">
+        <h2 class="panel-title">
+          Filtreler
+          <button class="link-btn" id="clearFilters" hidden>temizle</button>
+        </h2>
+
+        <div class="field">
+          <span class="field-label">Severity</span>
+          <div class="chips" id="severityChips"></div>
+          <p class="field-note" id="severityNote" hidden>
+            Severity seçiliyken PDF raporları aramaya dahil edilmez —
+            PDF chunk'larının severity değeri yok.
+          </p>
+        </div>
+
+        <div class="field">
+          <span class="field-label">Kaynak</span>
+          <div class="chips" id="sourceChips"></div>
+        </div>
+      </section>
+
+      <!-- Örnek sorular -->
+      <section class="panel">
+        <h2 class="panel-title">Örnek sorular</h2>
+        <div class="examples" id="examples"></div>
+      </section>
+
+      <!-- Tanılama modu -->
+      <section class="panel">
+        <h2 class="panel-title">Tanılama</h2>
+        <label class="switch">
+          <input type="checkbox" id="scoreMode">
+          <span class="switch-track"><span class="switch-thumb"></span></span>
+          <span class="switch-label">
+            Yalnızca retrieval
+            <small>LLM çağrılmaz, sadece benzerlik skorları gösterilir (&lt;1 sn)</small>
+          </span>
+        </label>
+      </section>
+    </div>
+
+    <footer class="side-foot" id="modelInfo"></footer>
+  </aside>
+
+  <!-- ── Ana bölüm ────────────────────────────────────────── -->
+  <main class="main">
+    <header class="topbar">
+      <button class="icon-btn only-narrow" id="menuBtn" aria-label="Menü">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+          <path d="M4 7h16M4 12h16M4 17h16"/>
+        </svg>
+      </button>
+
+      <div class="status-pills" id="statusPills"></div>
+
+      <button class="ghost-btn" id="clearChat">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+          <path d="M5 7h14M10 7V5.5A1.5 1.5 0 0 1 11.5 4h1A1.5 1.5 0 0 1 14 5.5V7m-7 0 .8 11.1a1.5 1.5 0 0 0 1.5 1.4h5.4a1.5 1.5 0 0 0 1.5-1.4L17 7"/>
+        </svg>
+        Sohbeti temizle
+      </button>
+    </header>
+
+    <div class="transcript" id="transcript">
+      <div class="empty" id="emptyState">
+        <div class="empty-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4">
+            <path d="M12 2.5 4.5 5.8v5.7c0 4.6 3.1 8.9 7.5 10 4.4-1.1 7.5-5.4 7.5-10V5.8L12 2.5Z"/>
+            <path d="m8.8 11.9 2.3 2.3 4.3-4.5"/>
+          </svg>
+        </div>
+        <h1>CVE kayıtları ve tehdit raporları hakkında sor</h1>
+        <p>
+          Cevaplar yalnızca yerel bilgi tabanından üretilir. Embedding, vektör
+          arama ve üretimin tamamı bu cihazda çalışır — sorgu anında hiçbir ağ
+          çağrısı yapılmaz.
+        </p>
+      </div>
+    </div>
+
+    <div class="composer-wrap">
+      <form class="composer" id="composer">
+        <textarea id="input" rows="1" placeholder="Bir zafiyet veya tehdit hakkında sor…"
+                  autocomplete="off" spellcheck="false"></textarea>
+        <button type="submit" id="sendBtn" aria-label="Gönder">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+            <path d="M5 12h13m0 0-5-5m5 5-5 5"/>
+          </svg>
+        </button>
+      </form>
+      <p class="composer-hint">
+        <kbd>Enter</kbd> gönderir · <kbd>Shift</kbd>+<kbd>Enter</kbd> yeni satır
+      </p>
+    </div>
+  </main>
+
+  <div class="scrim" id="scrim" hidden></div>
+  <div class="toasts" id="toasts"></div>
+</div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>
