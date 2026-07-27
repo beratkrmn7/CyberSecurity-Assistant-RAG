@@ -1,0 +1,4 @@
+# PDF'ler ikili dosyadır. `tests/fixtures/sample-report.pdf` küçük ve tamamen
+# ASCII olduğu için Git onu metin sanıp Windows'ta CRLF'e çeviriyordu; bu da
+# xref tablosundaki bayt konumlarını kaydırıp dosyayı okunamaz hâle getiriyor.
+*.pdf binary

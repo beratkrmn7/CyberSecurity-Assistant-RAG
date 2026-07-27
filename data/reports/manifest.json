@@ -1,0 +1,148 @@
+{
+  "generated_at": "2026-07-27T17:53:05+00:00",
+  "count": 10,
+  "reports": [
+    {
+      "filename": "cisa-2022-top-routinely-exploited-vulnerabilities.pdf",
+      "title": "2022 Top Routinely Exploited Vulnerabilities (AA23-215A)",
+      "publisher": "CISA / NSA / FBI and international partners",
+      "url": "https://media.defense.gov/2023/Aug/03/2003273618/-1/-1/0/CSA_2022_TOP_ROUTINELY_EXPLOITED_VULNERABILITIES.PDF",
+      "topics": [
+        "exploited-cve",
+        "apache",
+        "windows"
+      ],
+      "retrieved_at": "2026-07-27T17:53:03+00:00",
+      "sha256": "0d44992ef0ce17d8e3e386d1188186fa2c6e66fbd6fc1a9ea36d08effcb2b4c5",
+      "bytes": 1303780
+    },
+    {
+      "filename": "cisa-2023-top-routinely-exploited-vulnerabilities.pdf",
+      "title": "2023 Top Routinely Exploited Vulnerabilities (AA24-317A)",
+      "publisher": "CISA / FBI / NSA and international partners",
+      "url": "https://media.defense.gov/2024/Nov/12/2003581596/-1/-1/0/CSA-2023-TOP-ROUTINELY-EXPLOITED-VULNERABILITIES.PDF",
+      "topics": [
+        "exploited-cve",
+        "zero-day",
+        "apache"
+      ],
+      "retrieved_at": "2026-07-27T17:53:02+00:00",
+      "sha256": "5566184c350084c2cb90c166f25bb27bdf396e23057ca96250acb4cf7bd69da7",
+      "bytes": 1227941
+    },
+    {
+      "filename": "cisa-fbi-nsa-dprk-cyber-espionage-2024.pdf",
+      "title": "North Korea Cyber Group Conducts Global Espionage Campaign to Advance Regime's Military and Nuclear Programs (AA24-207A)",
+      "publisher": "CISA / FBI / NSA and international partners",
+      "url": "https://media.defense.gov/2024/Jul/25/2003510137/-1/-1/0/Joint-CSA-North-Korea-Cyber-Espionage-Advance-Military-Nuclear-Programs.PDF",
+      "topics": [
+        "lazarus",
+        "north-korea",
+        "espionage",
+        "ransomware"
+      ],
+      "retrieved_at": "2026-07-27T17:52:58+00:00",
+      "sha256": "4688aee0d07f78ec8e46f58a7e4bfc2658f6d1af00cd405d4c9755a5cb1855bd",
+      "bytes": 823509
+    },
+    {
+      "filename": "cisa-log4shell-log4j-mitigation-2021.pdf",
+      "title": "Mitigating Log4Shell and Other Log4j-Related Vulnerabilities (AA21-356A)",
+      "publisher": "CISA / FBI / NSA and international partners",
+      "url": "https://media.defense.gov/2021/Dec/22/2002914139/-1/-1/0/JOINT_CSA_MITIGATING_LOG4SHELL_OTHER_LOG4J_VULNERABILITIES_20211222_.PDF",
+      "topics": [
+        "apache",
+        "web-server",
+        "exploited-cve",
+        "zero-day"
+      ],
+      "retrieved_at": "2026-07-27T17:53:04+00:00",
+      "sha256": "a10beefa31e94d9c11a3c42ce526e67b13f56e9384eac16b3d0bebebda292d8b",
+      "bytes": 857205
+    },
+    {
+      "filename": "cisa-nsa-living-off-the-land-2024.pdf",
+      "title": "Identifying and Mitigating Living Off the Land Techniques",
+      "publisher": "CISA / NSA / FBI and international partners",
+      "url": "https://media.defense.gov/2024/Feb/07/2003389936/-1/-1/0/JOINT-GUIDANCE-IDENTIFYING-AND-MITIGATING-LOTL.PDF",
+      "topics": [
+        "windows",
+        "living-off-the-land",
+        "detection"
+      ],
+      "retrieved_at": "2026-07-27T17:53:05+00:00",
+      "sha256": "a7f6fef3b2e964af32c1c823d8c79447bdbf95dbb43f9fe65a8abe49541781b0",
+      "bytes": 1135482
+    },
+    {
+      "filename": "fbi-cisa-stopransomware-akira-2025.pdf",
+      "title": "#StopRansomware: Akira Ransomware",
+      "publisher": "FBI IC3 / CISA / Europol EC3 / NCSC-NL",
+      "url": "https://www.ic3.gov/CSA/2025/251113.pdf",
+      "topics": [
+        "ransomware",
+        "exploited-cve"
+      ],
+      "retrieved_at": "2026-07-27T17:52:07+00:00",
+      "sha256": "c3f805637ed8fd8884996d00144ef338dedc58257d6f5deb3afc65ff18947bd1",
+      "bytes": 970925
+    },
+    {
+      "filename": "fbi-ic3-internet-crime-report-2024.pdf",
+      "title": "2024 Internet Crime Report",
+      "publisher": "FBI Internet Crime Complaint Center (IC3)",
+      "url": "https://www.ic3.gov/AnnualReport/Reports/2024_IC3Report.pdf",
+      "topics": [
+        "phishing",
+        "credential-theft",
+        "ransomware"
+      ],
+      "retrieved_at": "2026-07-27T17:52:11+00:00",
+      "sha256": "ba494b0a1bd991c722cf65619eb518329175b898fb508e8c84fc7dd12e07cac0",
+      "bytes": 3049659
+    },
+    {
+      "filename": "google-tag-year-in-review-of-zero-days.pdf",
+      "title": "We're All in this Together: A Year in Review of Zero-Days Exploited In-the-Wild",
+      "publisher": "Google Threat Analysis Group and Mandiant",
+      "url": "https://storage.googleapis.com/gweb-uniblog-publish-prod/documents/Year_in_Review_of_ZeroDays.pdf",
+      "topics": [
+        "zero-day",
+        "exploited-cve",
+        "windows"
+      ],
+      "retrieved_at": "2026-07-27T17:52:04+00:00",
+      "sha256": "6e772571984fa9f4e6aa629eb974ba416cab475c2efef5f62df94d255b8c34df",
+      "bytes": 976245
+    },
+    {
+      "filename": "nsa-fbi-cisa-dprk-ransomware-funding-2023.pdf",
+      "title": "Ransomware Attacks on Critical Infrastructure Fund DPRK Malicious Cyber Activities (AA23-040A)",
+      "publisher": "NSA / FBI / CISA and international partners",
+      "url": "https://media.defense.gov/2023/Feb/09/2003159161/-1/-1/0/CSA_Ransomware_Attacks_on_CI_Fund_DPRK_Activities.PDF",
+      "topics": [
+        "lazarus",
+        "north-korea",
+        "ransomware"
+      ],
+      "retrieved_at": "2026-07-27T17:52:59+00:00",
+      "sha256": "6f57812f5abec9a1586934827c65fde06b182c34358d216315239bf9b1888513",
+      "bytes": 678749
+    },
+    {
+      "filename": "nsa-fbi-dprk-social-engineering-2023.pdf",
+      "title": "North Korea Using Social Engineering to Enable Hacking of Think Tanks, Academia, and Media",
+      "publisher": "NSA / FBI and Republic of Korea partners",
+      "url": "https://media.defense.gov/2023/Jun/01/2003234055/-1/-1/0/JOINT_CSA_DPRK_SOCIAL_ENGINEERING.PDF",
+      "topics": [
+        "lazarus",
+        "north-korea",
+        "phishing",
+        "social-engineering"
+      ],
+      "retrieved_at": "2026-07-27T17:53:00+00:00",
+      "sha256": "0fd5f8eae424bbf1c3b6776288a4830c908e800e5f9907c5e7ab8afc739f17c3",
+      "bytes": 954546
+    }
+  ]
+}
