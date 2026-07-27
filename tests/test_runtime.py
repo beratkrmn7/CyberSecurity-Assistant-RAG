@@ -25,6 +25,7 @@ from src.foundry_runtime import (
     PUBLIC_LOAD_ERROR,
     READY,
     FoundryRuntime,
+    LoadAttribution,
     ModelNotReadyError,
 )
 
@@ -213,30 +214,81 @@ def test_basarili_yuklemeden_sonra_hata_alanlari_temizlenir():
     assert runtime.get_internal_error() is None
 
 
-# ── Yükleme penceresi ────────────────────────────────────────────
+# ── Yükleme sahipliği ────────────────────────────────────────────
 # Sunucu "bu istek yüklemeyi başlattı mı" ile "yalnızca bekledi mi" ayrımını
-# bu pencereyi kendi başlangıç anıyla karşılaştırarak yapıyor.
+# buradan okuyor. Önceki sürüm bunu zaman damgalarından *çıkarıyordu* ("yükleme
+# penceresi isteğin başlangıcından sonra mı başladı") ve eş zamanlı iki soğuk
+# istekte yanlış cevap veriyordu: ikisi de yükleme başlamadan önce başladığı
+# için ikisi de "ben başlattım" diyordu. Sahiplik artık `_load_lock`'u alıp
+# yüklemeyi fiilen çalıştıran çağırana yazılıyor.
 
-def test_yukleme_penceresi_baslangictan_once_bostur():
+def test_hazir_calisma_zamani_kayda_hicbir_sey_yazmaz():
+    runtime = make_runtime()
+    runtime.ensure_loaded()  # ısıt
+
+    kayit = LoadAttribution()
+    with runtime.attribute_loads(kayit):
+        runtime.ensure_loaded()
+
+    assert kayit.initiated is False
+    assert kayit.waited is False
+    assert kayit.wait_ms == 0.0
+
+
+def test_yuklemeyi_baslatan_kayitta_isaretlenir():
     runtime = make_runtime()
 
-    assert runtime.load_window() == (None, None)
+    kayit = LoadAttribution()
+    with runtime.attribute_loads(kayit):
+        runtime.ensure_loaded()
+
+    assert kayit.initiated is True
+    assert kayit.waited is True, "başlatan istek de yüklemeyi beklemiştir"
+    # Sahte yükleyici iki modeli 0.05'er saniyede kuruyor.
+    assert kayit.wait_ms >= 50
 
 
-def test_yukleme_penceresi_yuklemeyi_kapsar():
+def test_es_zamanli_soguk_cagrilarda_yalnizca_biri_baslatir():
+    """**Asıl regresyon.** Sekiz eş zamanlı soğuk çağrı, tek başlatan.
+
+    Zaman damgasına dayanan eski mantıkta hepsi yükleme başlamadan önce
+    başladığı için hepsi `triggered` raporlardı.
+    """
     runtime = make_runtime()
-    once = time.perf_counter()
+    start = threading.Barrier(8)
+    kayitlar = []
+    kayit_kilidi = threading.Lock()
+    hatalar = []
 
-    runtime.ensure_loaded()
+    def worker():
+        kayit = LoadAttribution()
+        try:
+            start.wait(timeout=5)
+            with runtime.attribute_loads(kayit):
+                runtime.ensure_loaded()
+        except Exception as e:  # noqa: BLE001 - hatayı testin kendisi raporlar
+            hatalar.append(e)
+        with kayit_kilidi:
+            kayitlar.append(kayit)
 
-    sonra = time.perf_counter()
-    basladi, bitti = runtime.load_window()
-    assert basladi is not None and bitti is not None
-    assert once <= basladi <= bitti <= sonra
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=15)
+
+    assert not hatalar, hatalar
+    assert len(kayitlar) == 8
+    baslatanlar = [k for k in kayitlar if k.initiated]
+    assert len(baslatanlar) == 1, (
+        f"{len(baslatanlar)} çağrı yüklemeyi başlattığını raporladı"
+    )
+    assert all(k.waited for k in kayitlar), "bekleyen çağrılar beklemediğini söyledi"
+    assert runtime.load_count == 1
 
 
-def test_suren_yuklemede_pencere_acik_kalir():
-    """Yükleme sürerken bekleyen bir istek bunu 'hâlâ sürüyor' diye görmeli."""
+def test_arka_planda_baslayan_yuklemeyi_bekleyen_baslatan_sayilmaz():
+    """Isınma zaten sürerken gelen istek: bekledi, ama başlatmadı."""
     yuklemede = threading.Event()
     devam = threading.Event()
 
@@ -246,17 +298,62 @@ def test_suren_yuklemede_pencere_acik_kalir():
         return f"client::{alias}"
 
     runtime = make_runtime(client_loader=slow_loader)
-    thread = threading.Thread(target=runtime.ensure_loaded)
-    thread.start()
+    # Isınma iş parçacığının kaydı yok: yükleme ona ait, hiçbir isteğe yazılmaz.
+    isinma = threading.Thread(target=runtime.ensure_loaded)
+    isinma.start()
     yuklemede.wait(timeout=5)
 
-    basladi, bitti = runtime.load_window()
-    assert basladi is not None
-    assert bitti is None, "yükleme sürerken pencere kapanmış görünüyor"
+    kayit = LoadAttribution()
 
+    def istek():
+        with runtime.attribute_loads(kayit):
+            runtime.ensure_loaded()
+
+    bekleyen = threading.Thread(target=istek)
+    bekleyen.start()
+    time.sleep(0.1)  # istek bu süre boyunca kilitte beklesin
     devam.set()
-    thread.join(timeout=10)
-    assert runtime.load_window()[1] is not None
+
+    isinma.join(timeout=10)
+    bekleyen.join(timeout=10)
+
+    assert kayit.initiated is False, "arka planda başlayan yükleme isteğe yazıldı"
+    assert kayit.waited is True
+    assert kayit.wait_ms >= 50
+    assert runtime.load_count == 1
+
+
+def test_basarisiz_yuklemede_de_sahiplik_kaydedilir():
+    """Yükleme patlasa da bekleme gerçekleşti; kayıt bunu yansıtmalı."""
+
+    def failing_loader(manager, alias, kind):
+        time.sleep(0.05)
+        raise ModelNotReadyError("model yok")
+
+    runtime = make_runtime(client_loader=failing_loader)
+    kayit = LoadAttribution()
+
+    with pytest.raises(ModelNotReadyError):
+        with runtime.attribute_loads(kayit):
+            runtime.ensure_loaded()
+
+    assert kayit.initiated is True
+    assert kayit.waited is True
+    assert kayit.wait_ms >= 50
+
+
+def test_kayit_bloktan_cikinca_cozulur():
+    """Blok bittikten sonraki yüklemeler artık o isteğe yazılmamalı."""
+    runtime = make_runtime()
+    kayit = LoadAttribution()
+
+    with runtime.attribute_loads(kayit):
+        pass
+
+    runtime.ensure_loaded()  # blok dışında yükleme
+
+    assert kayit.initiated is False
+    assert kayit.waited is False
 
 
 def test_yarim_yuklenen_istemciler_yayinlanmaz():

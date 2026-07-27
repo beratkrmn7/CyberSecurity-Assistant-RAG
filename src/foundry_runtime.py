@@ -67,6 +67,51 @@ class GenerationFailedError(RuntimeError):
         self.public_message = self.PUBLIC_MESSAGE
 
 
+class LoadAttribution:
+    """Tek bir isteğin model yüklemesiyle ilişkisi.
+
+    Üç durumu ayırt eder ve üçü de **kesin**dir, tahmin değil:
+
+      * `initiated` — yüklemeyi bu istek başlattı (yani `_load_now()`'ı bu
+        isteğin çağrı yığını çalıştırdı),
+      * `waited`    — bu istek bir yüklemenin bitmesini bekledi (kendi
+        başlattığı ya da başkasının sürdürdüğü),
+      * ikisi de yanlış — çalışma zamanı zaten hazırdı ya da istek modele hiç
+        dokunmadı.
+
+    Neden zaman damgası karşılaştırması yetmiyordu: önceki sürüm "yükleme
+    penceresinin başlangıcı isteğin başlangıcından sonra mı" diye bakıyordu.
+    Aynı anda gelen iki soğuk istek düşünüldüğünde ikisi de yükleme
+    başlamadan *önce* başlamış olur, dolayısıyla **ikisi de** yüklemeyi
+    başlattığını raporlardı. Oysa `_load_lock` gereği yalnızca biri başlatır.
+
+    Kayıt nesnesi isteğe aittir (iş parçacığına değil): SSE jeneratörü iki
+    `yield` arasında farklı iş parçacıklarına taşınabiliyor. `attribute_loads()`
+    yalnızca **eşzamanlı (yield içermeyen) çağrı blokları** boyunca bu nesneyi
+    o anki iş parçacığına bağlar.
+    """
+
+    __slots__ = ("initiated", "waited", "wait_ms")
+
+    def __init__(self) -> None:
+        self.initiated = False
+        self.waited = False
+        self.wait_ms = 0.0
+
+    def _note_wait(self, seconds: float) -> None:
+        self.waited = True
+        self.wait_ms += seconds * 1000
+
+    def _note_initiated(self) -> None:
+        self.initiated = True
+
+    def __repr__(self) -> str:  # pragma: no cover - yalnızca hata ayıklama
+        return (
+            f"LoadAttribution(initiated={self.initiated}, "
+            f"waited={self.waited}, wait_ms={self.wait_ms:.1f})"
+        )
+
+
 # İstemciye gönderilen yükleme hatası. Gerçek istisna metni (dosya yolları,
 # site-packages, stack trace) yalnızca log'a yazılır.
 MODEL_LOAD_FAILED = "MODEL_LOAD_FAILED"
@@ -178,14 +223,11 @@ class FoundryRuntime:
         self._load_ms: Optional[float] = None
         self._load_count = 0
 
-        # Yükleme penceresi (`time.perf_counter()` işaretleri). Bir isteğin
-        # yüklemeyi *başlatıp başlatmadığını* mı yoksa yalnızca *beklediğini* mi
-        # ayırt etmek için gerekli: istek kendi `t0`'ını bu pencereyle
-        # karşılaştırır. İş parçacığına özel değişken kullanılamıyor, çünkü SSE
-        # jeneratörü anyio havuzunda parça parça, farklı iş parçacıklarında
-        # çalışabiliyor.
-        self._load_started_at: Optional[float] = None
-        self._load_finished_at: Optional[float] = None
+        # Yükleme sahipliği kaydı. `attribute_loads()` bir isteğin `LoadAttribution`
+        # nesnesini, yalnızca eşzamanlı bir çağrı bloğu süresince o anki iş
+        # parçacığına bağlar; `ensure_loaded()` yüklemeyi kimin başlattığını ve
+        # kimin beklediğini buraya işaretler.
+        self._attribution_slot = threading.local()
 
         # Üretim kapısı: yerel çalışma zamanına aynı anda tek üretim girer.
         self._generation_lock = threading.Lock()
@@ -250,15 +292,28 @@ class FoundryRuntime:
         with self._status_lock:
             return self._error_internal
 
-    def load_window(self) -> tuple[Optional[float], Optional[float]]:
-        """Son yüklemenin (başlangıç, bitiş) `perf_counter` işaretleri.
+    @contextmanager
+    def attribute_loads(self, attribution: LoadAttribution) -> Iterator[LoadAttribution]:
+        """Blok içinde olan yüklemeleri `attribution` nesnesine yazar.
 
-        Bitiş `None` ise yükleme hâlâ sürüyor. Çağıran, kendi başlangıç anını
-        bu pencereyle karşılaştırarak yüklemeyi *kendisinin başlattığını* mı
-        yoksa yalnızca *beklediğini* mi ayırt eder.
+        **Yalnızca eşzamanlı bloklarda kullanılmalı** — içine `yield` konmamalı.
+        Bağlama iş parçacığı üzerinden yapılıyor; jeneratör iki `yield` arasında
+        başka bir iş parçacığına taşınırsa işaret yanlış isteğe yazılırdı. Blok
+        eşzamanlı olduğu sürece çağrı yığını (dolayısıyla iş parçacığı) sabittir,
+        `prepare_query()` ya da `get_chat_client()` ne kadar derinde yüklerse
+        yüklesin işaret doğru isteğe düşer.
+
+        İç içe kullanım güvenli: önceki kayıt saklanıp çıkışta geri konur.
         """
-        with self._status_lock:
-            return self._load_started_at, self._load_finished_at
+        previous = getattr(self._attribution_slot, "current", None)
+        self._attribution_slot.current = attribution
+        try:
+            yield attribution
+        finally:
+            self._attribution_slot.current = previous
+
+    def _current_attribution(self) -> Optional[LoadAttribution]:
+        return getattr(self._attribution_slot, "current", None)
 
     def models_cached(self) -> Optional[bool]:
         """Her iki model de diskte mi? Yükleme yapmaz.
@@ -293,17 +348,36 @@ class FoundryRuntime:
         Çift kontrollü kilit: hızlı yolda hiç kilit alınmaz; yükleme sürerken
         gelen ikinci istek birincinin yüklediği istemcileri kullanır, ikinci bir
         yükleme başlatmaz.
+
+        Sahiplik tam da burada belirlenir: `_load_lock`'u alıp `_load_now()`'ı
+        çalıştıran **tek** çağıran yüklemeyi başlatmış olur; kilitte bekleyip
+        hazır istemcileri bulan çağıran ise yalnızca beklemiştir. İkisi
+        `attribute_loads()` ile bağlanmış kayda ayrı ayrı işaretlenir.
         """
         clients = self._published_clients()
         if clients is not None:
+            # Hızlı yol: hazır çalışma zamanı. Ne bekleme var ne yükleme.
             return clients
+
+        attribution = self._current_attribution()
+        wait_started = time.perf_counter()
 
         with self._load_lock:
             # Kilidi beklerken başka bir iş parçacığı yüklemiş olabilir.
             clients = self._published_clients()
             if clients is not None:
+                if attribution is not None:
+                    attribution._note_wait(time.perf_counter() - wait_started)
                 return clients
-            return self._load_now()
+
+            if attribution is not None:
+                attribution._note_initiated()
+            try:
+                return self._load_now()
+            finally:
+                # Hata durumunda da bekleme gerçekleşti; `finally` ile yazılıyor.
+                if attribution is not None:
+                    attribution._note_wait(time.perf_counter() - wait_started)
 
     def _published_clients(self) -> Optional[tuple[Any, Any, Any]]:
         with self._status_lock:
@@ -318,8 +392,6 @@ class FoundryRuntime:
             self._state = LOADING
             self._error_internal = None
             self._error_code = None
-            self._load_started_at = started
-            self._load_finished_at = None
 
         logger.info(
             "model_load_started chat=%s embed=%s", self.chat_model, self.embed_model
@@ -340,7 +412,6 @@ class FoundryRuntime:
                 self._error_internal = f"{type(e).__name__}: {e}"
                 self._error_code = MODEL_LOAD_FAILED
                 self._load_ms = None
-                self._load_finished_at = finished
                 self._manager = None
                 self._chat_client = None
                 self._embed_client = None
@@ -363,7 +434,6 @@ class FoundryRuntime:
             self._error_internal = None
             self._error_code = None
             self._load_ms = elapsed_ms
-            self._load_finished_at = finished
             self._load_count += 1
 
         logger.info("model_load_finished duration_ms=%.0f", elapsed_ms)

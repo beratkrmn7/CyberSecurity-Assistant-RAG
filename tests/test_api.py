@@ -329,36 +329,39 @@ def test_temizlenen_ad_hicbir_zaman_ayirici_icermez():
 # sunucunun kendi muhasebesi: hangi aşama olayları çıkıyor, süreler hangi
 # noktadan itibaren sayılıyor, kilit alınıyor mu.
 
-@pytest.fixture
-def sahte_uretim(monkeypatch):
-    """`prepare_query` ve `stream_completion`'ı sahteleriyle değiştirir."""
+def _sahte_prepare(*_a, **_k):
+    """Retrieval sonucunu taklit eder; kendisi model istemcisi almaz."""
+    return {
+        "ready": True,
+        "messages": [{"role": "user", "content": "soru"}],
+        "sources": [
+            {"source": "nvd", "id": "CVE-1", "severity": "CRITICAL", "score": 0.51}
+        ],
+        "chunks": [(0.51, "nvd", "CVE-1", "CRITICAL", "metin")],
+        "below_threshold": False,
+        "used_embedding": True,
+    }
+
+
+def _sahte_runtime(client_loader=None):
     from src.foundry_runtime import FoundryRuntime
 
-    sahte_runtime = FoundryRuntime(
+    return FoundryRuntime(
         app_name="test-app",
         chat_model="sahte-chat",
         embed_model="sahte-embed",
         manager_factory=lambda name: object(),
-        client_loader=lambda manager, alias, kind: f"client::{alias}",
+        client_loader=client_loader
+        or (lambda manager, alias, kind: f"client::{alias}"),
     )
-    monkeypatch.setattr(server, "runtime", sahte_runtime)
 
-    monkeypatch.setattr(
-        server,
-        "prepare_query",
-        lambda *a, **k: {
-            "ready": True,
-            "messages": [{"role": "user", "content": "soru"}],
-            "sources": [
-                {"source": "nvd", "id": "CVE-1", "severity": "CRITICAL", "score": 0.51}
-            ],
-            "chunks": [(0.51, "nvd", "CVE-1", "CRITICAL", "metin")],
-            "below_threshold": False,
-            # Gerçek `prepare_query` alakalı bir soruda embedding hesaplar;
-            # yükleme muhasebesi bu alana bakıyor.
-            "used_embedding": True,
-        },
-    )
+
+@pytest.fixture
+def sahte_uretim(monkeypatch):
+    """`prepare_query` ve `stream_completion`'ı sahteleriyle değiştirir."""
+    sahte_runtime = _sahte_runtime()
+    monkeypatch.setattr(server, "runtime", sahte_runtime)
+    monkeypatch.setattr(server, "prepare_query", _sahte_prepare)
     monkeypatch.setattr(
         server, "stream_completion", lambda *a, **k: iter(["Lazarus ", "phishing."])
     )
@@ -431,7 +434,36 @@ def test_ilk_alakali_soru_yuklemeyi_baslattigini_raporlar(sahte_uretim):
 
     assert metrics["triggered_model_load"] is True
     assert metrics["waited_for_model_load"] is True
-    assert metrics["model_load_ms"] > 0
+    # Sahte yükleyici anında döndüğü için süre 0.1 ms'in altında kalabilir;
+    # sürenin gerçekten ölçüldüğü aşağıda yavaş yükleyiciyle sınanıyor.
+    assert metrics["model_load_ms"] >= 0
+
+
+def test_yukleme_suresi_gercekten_olculur(monkeypatch):
+    """`model_load_ms` isteğin yükleme için beklediği süredir, sabit değil."""
+    from src.foundry_runtime import FoundryRuntime
+
+    def yavas_yukleyici(manager, alias, kind):
+        time.sleep(0.1)
+        return f"client::{alias}"
+
+    yavas_runtime = FoundryRuntime(
+        app_name="test-app",
+        chat_model="sahte-chat",
+        embed_model="sahte-embed",
+        manager_factory=lambda name: object(),
+        client_loader=yavas_yukleyici,
+    )
+    monkeypatch.setattr(server, "runtime", yavas_runtime)
+    monkeypatch.setattr(server, "prepare_query", _sahte_prepare)
+    monkeypatch.setattr(server, "stream_completion", lambda *a, **k: iter(["cevap"]))
+
+    metrics = sse_events(ask("Lazarus grubu hangi teknikleri kullanıyor?"))[-1]
+
+    # İki model 0.1'er saniyede yükleniyor.
+    assert metrics["triggered_model_load"] is True
+    assert metrics["model_load_ms"] >= 150, metrics["model_load_ms"]
+    assert metrics["total_ms"] >= metrics["model_load_ms"]
 
 
 def test_isinmis_istek_yukleme_raporlamaz(sahte_uretim):
@@ -528,6 +560,63 @@ def test_arka_plan_isinmasini_bekleyen_istek_baslatan_gorunmez(monkeypatch):
         "arka planda başlayan yükleme isteğe fatura edildi"
     )
     assert yavas_runtime.load_count == 1
+
+
+def test_es_zamanli_iki_soguk_istekte_tek_baslatan_var(monkeypatch):
+    """**Asıl regresyon.** Aynı anda gelen iki soğuk istek, tek yükleme sahibi.
+
+    Eski mantık sahipliği zaman damgasından çıkarıyordu ("yükleme penceresi bu
+    isteğin başlangıcından sonra mı başladı"). Aynı anda gelen iki soğuk istek
+    de yükleme başlamadan önce başladığı için **ikisi de** `triggered` diyordu;
+    oysa `_load_lock` gereği yalnızca biri yüklemeyi çalıştırır.
+
+    Yükleme bilinçli olarak retrieval sırasında tetikleniyor: üretim kapısı
+    dışında kaldığı için iki istek gerçekten aynı anda yarışır (üretim kilidinin
+    içinde olsaydı ikinci istek zaten hazır bir çalışma zamanı bulurdu).
+    """
+    import threading
+
+    kapi = threading.Barrier(2)
+
+    def yavas_yukleyici(manager, alias, kind):
+        time.sleep(0.15)
+        return f"client::{alias}"
+
+    yavas_runtime = _sahte_runtime(client_loader=yavas_yukleyici)
+
+    def eszamanli_prepare(*a, **k):
+        # İki istek burada buluşur, sonra ikisi birden yüklemeye koşar.
+        kapi.wait(timeout=5)
+        server.runtime.get_embedding_client()
+        return _sahte_prepare()
+
+    monkeypatch.setattr(server, "runtime", yavas_runtime)
+    monkeypatch.setattr(server, "prepare_query", eszamanli_prepare)
+    monkeypatch.setattr(server, "stream_completion", lambda *a, **k: iter(["cevap"]))
+
+    sonuclar = []
+    sonuc_kilidi = threading.Lock()
+
+    def istek():
+        metrics = sse_events(ask("Lazarus grubu hangi teknikleri kullanıyor?"))[-1]
+        with sonuc_kilidi:
+            sonuclar.append(metrics)
+
+    threads = [threading.Thread(target=istek) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=20)
+
+    assert len(sonuclar) == 2, "istekler tamamlanmadı"
+    baslatanlar = [m for m in sonuclar if m["triggered_model_load"]]
+    assert len(baslatanlar) == 1, (
+        f"{len(baslatanlar)} istek yüklemeyi başlattığını raporladı"
+    )
+    # İkisi de yüklemeyi bekledi: biri yükledi, diğeri kilitte bekledi.
+    assert all(m["waited_for_model_load"] for m in sonuclar)
+    assert all(m["model_load_ms"] > 0 for m in sonuclar)
+    assert yavas_runtime.load_count == 1, "model birden fazla kez yüklendi"
 
 
 def test_geriye_donuk_alan_bekleme_anlamini_tasir(sahte_uretim):
