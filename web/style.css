@@ -625,6 +625,17 @@ button { cursor: pointer; }
   color: var(--text-faint);
 }
 
+/* Süre özeti — sunucunun ölçtüğü aşama süreleri. Kaynak kartıyla aynı sessiz
+   tonda: bilgi tanılama içindir, cevabın önüne geçmemeli. */
+.metrics {
+  margin-top: 8px;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  line-height: 1.6;
+  color: var(--text-faint);
+  word-break: break-word;
+}
+
 /* ── Giriş alanı ───────────────────────────────────────────── */
 .composer-wrap { padding: 10px 22px 18px; }
 

@@ -19,12 +19,27 @@ EMPTY_STATE.removeAttribute("id");
 
 const state = {
   sessionId: (crypto.randomUUID ? crypto.randomUUID() : String(Date.now())),
-  messages: [],            // {role, content, sources?, refused?, failed?}
+  messages: [],            // {role, content, sources?, refused?, failed?, metrics?}
   severities: new Set(),
   sources: new Set(),
   meta: null,
+  runtime: null,           // /api/runtime anlık görüntüsü
   busy: false,
   controller: null,        // üretimi iptal etmek için
+  // Her isteğe artan bir numara verilir. İptal edilen bir isteğin geciken rAF
+  // çizimi veya son olayları, o sırada başlamış YENİ bir mesajı değiştirmemeli;
+  // her geri çağırma kendi numarasını doğrular.
+  requestSeq: 0,
+};
+
+/* Sunucunun bildirdiği aşamalar. Eskiden arayüz 8 saniye sonra körlemesine
+ * "modeller ilk kez yükleniyor olabilir" yazıyordu; artık gerçek durum
+ * sunucudan geliyor ve model hazırken bu not hiç gösterilmiyor. */
+const PHASE_TEXT = {
+  loading_models: "Modeller yükleniyor…",
+  retrieving: "Kayıtlar aranıyor…",
+  queued: "Üretim sırası bekleniyor…",
+  generating: "Cevap üretiliyor…",
 };
 
 /* ── Metin biçimlendirme ──────────────────────────────────── */
@@ -139,6 +154,33 @@ function sourcesEl(sources, { previews = false } = {}) {
   return details;
 }
 
+/* ── Süre özeti ───────────────────────────────────────────── */
+
+const secs = (ms) => (ms == null ? null : (ms / 1000).toFixed(1) + " sn");
+
+/** Sunucunun ölçtüğü süreleri kompakt bir satıra çevirir.
+ *
+ *  `paintMs` istemci tarafında ölçülür: ilk token'ın SSE olayı olarak
+ *  alınmasıyla ekrana çizilmesi arasındaki süre. Ayrı gösteriliyor ki
+ *  "yavaşlık arayüzden mi geliyor" sorusu tahminle değil ölçümle
+ *  cevaplanabilsin. */
+function metricsEl(m) {
+  const bits = [];
+  if (m.model_was_loaded_for_request) bits.push(`model yükleme ${secs(m.model_load_ms)}`);
+  bits.push(`retrieval ${secs(m.retrieval_ms)}`);
+  bits.push(`sıra ${secs(m.queue_wait_ms)}`);
+  if (m.first_token_ms != null) bits.push(`ilk token ${secs(m.first_token_ms)}`);
+  bits.push(`toplam ${secs(m.total_ms)}`);
+  if (m.paint_ms != null) bits.push(`çizim ${secs(m.paint_ms)}`);
+  bits.push(`pid ${m.process_id}`);
+
+  const el = document.createElement("div");
+  el.className = "metrics";
+  el.textContent = bits.join(" · ");
+  el.title = `request_id ${m.request_id}`;
+  return el;
+}
+
 /* ── Mesaj çizimi ─────────────────────────────────────────── */
 
 function userEl(text) {
@@ -192,6 +234,7 @@ function renderThread() {
     if (m.failed) answer.classList.add("failed");
     answer.innerHTML = m.failed ? m.content : renderMd(m.content);
     if (m.sources && m.sources.length) body.append(sourcesEl(m.sources));
+    if (m.metrics) body.append(metricsEl(m.metrics));
     thread.append(el);
   }
 
@@ -225,23 +268,18 @@ async function ask(question) {
   const { el, body, answer } = botShell();
   thread.append(el);
 
-  // Aşama göstergesi: ilk soruda modeller yükleniyor olabilir (1-2 dk).
+  // Aşama göstergesi. Metin sunucudan gelen `status` olaylarıyla güncellenir;
+  // arayüz artık ne olduğunu tahmin etmiyor.
   const phase = document.createElement("div");
   phase.className = "phase";
-  phase.innerHTML = `<span class="spin"></span><span class="text">Kayıtlar aranıyor…</span>
+  phase.innerHTML = `<span class="spin"></span><span class="text">Bağlanılıyor…</span>
                      <span class="elapsed"></span>`;
   body.prepend(phase);
 
-  const started = Date.now();
+  const started = performance.now();
   const ticker = setInterval(() => {
-    const s = (Date.now() - started) / 1000;
+    const s = (performance.now() - started) / 1000;
     phase.querySelector(".elapsed").textContent = `${s.toFixed(0)} sn`;
-    if (s > 8 && !phase.querySelector(".note")) {
-      const note = document.createElement("span");
-      note.className = "note";
-      note.textContent = "· modeller ilk kez yükleniyor olabilir";
-      phase.append(note);
-    }
   }, 250);
 
   const box = $("transcript");
@@ -250,17 +288,26 @@ async function ask(question) {
   // Önce controller, sonra setBusy: gönder düğmesi "durdur"a dönüşürken
   // iptal edilecek isteğin hazır olması gerekiyor.
   state.controller = new AbortController();
+  const mySeq = ++state.requestSeq;
   setBusy(true);
 
   let text = "";
   let sources = [];
+  let metrics = null;
   let refused = false;
   let failed = false;
   let pending = null;
+  // İlk token'ın *alındığı* an; ekrana çizildiği anla farkı istemci tarafı
+  // gecikmesini verir.
+  let firstTokenAt = null;
+  let paintMs = null;
 
   const paint = () => {
     pending = null;
+    // İptal edilmiş bir isteğin geciken çizimi yeni mesajı bozmasın.
+    if (mySeq !== state.requestSeq) return;
     answer.innerHTML = renderMd(text);
+    if (paintMs === null && firstTokenAt !== null) paintMs = performance.now() - firstTokenAt;
     box.scrollTop = box.scrollHeight;
   };
 
@@ -300,8 +347,16 @@ async function ask(question) {
         if (!line) continue;
         const ev = JSON.parse(line.slice(6));
 
-        if (ev.type === "status" && ev.phase === "generate") {
-          phase.querySelector(".text").textContent = "Cevap üretiliyor…";
+        // İptal edilmiş bir isteğin geç gelen olayları yeni mesaja yazmasın.
+        if (mySeq !== state.requestSeq) continue;
+
+        if (ev.type === "start") {
+          // Sunucu durumunu bu istekten öğrendik; kenar çubuğu da tazelensin.
+          if (state.runtime) state.runtime.model_state = ev.model_state;
+          renderPills();
+        } else if (ev.type === "status") {
+          const label = PHASE_TEXT[ev.phase];
+          if (label) phase.querySelector(".text").textContent = label;
         } else if (ev.type === "sources") {
           sources = ev.sources || [];
         } else if (ev.type === "token") {
@@ -309,6 +364,7 @@ async function ask(question) {
             phase.remove();
             clearInterval(ticker);
             answer.classList.add("streaming");
+            firstTokenAt = performance.now();
           }
           text += ev.text;
           // Her token'da yeniden çizmek yerine kareye bir kez çiz.
@@ -316,6 +372,8 @@ async function ask(question) {
         } else if (ev.type === "done") {
           text = ev.answer || text;
           refused = !!ev.below_threshold;
+        } else if (ev.type === "metrics") {
+          metrics = ev;
         } else if (ev.type === "error") {
           failed = true;
           text = ev.kind === "model"
@@ -342,14 +400,19 @@ async function ask(question) {
   }
 
   answer.classList.remove("streaming");
+  if (metrics && paintMs !== null) metrics.paint_ms = Math.round(paintMs * 10) / 10;
   state.messages.push({
     role: "assistant",
     content: text || "Cevap üretilemedi.",
     sources: refused || failed ? [] : sources,
+    metrics,
     refused,
     failed,
   });
   renderThread();
+  // Üretim bittiğine göre çalışma zamanı durumu değişmiş olabilir (ilk soruda
+  // model yüklenmiş olur); rozetleri tazele.
+  loadRuntime();
 }
 
 /* ── Tanılama modu ────────────────────────────────────────── */
@@ -427,6 +490,23 @@ function syncFilters() {
   renderPills();
 }
 
+/** Çalışma zamanı durumunu okunur bir rozete çevirir. */
+function runtimePill(rt) {
+  if (!rt) return "";
+  const label = {
+    not_loaded: "modeller yüklü değil",
+    loading: "modeller yükleniyor…",
+    ready: "modeller hazır",
+    error: "model hatası",
+  }[rt.model_state] || rt.model_state;
+
+  const cls = rt.model_state === "ready" ? "" : " warn";
+  const queue = rt.queued_requests
+    ? ` <b>${rt.queued_requests} sırada</b>`
+    : (rt.generation_busy ? " <b>üretiyor</b>" : "");
+  return `<span class="pill${cls}"><span class="dot"></span>${label}${queue}</span>`;
+}
+
 function renderPills() {
   const m = state.meta;
   if (!m) return;
@@ -438,6 +518,9 @@ function renderPills() {
     `<span class="pill">top-k <b>${m.top_k}</b></span>`,
   ];
 
+  const rt = runtimePill(state.runtime);
+  if (rt) pills.push(rt);
+
   const active = state.severities.size + state.sources.size;
   if (active) pills.push(`<span class="pill warn"><span class="dot"></span>${active} filtre etkin</span>`);
   if (!m.chunks) {
@@ -445,6 +528,36 @@ function renderPills() {
       <b>python scripts/ingest_data.py</b></span>`);
   }
   $("statusPills").innerHTML = pills.join("");
+}
+
+/** Çalışma zamanı durumunu okur. Bu uç nokta model **yüklemez**, bu yüzden
+ *  sayfa açılışını geciktirmeden yoklanabilir. Yükleme sürüyorsa hazır olana
+ *  kadar birkaç saniyede bir tekrar bakılır. */
+let runtimePollTimer = null;
+
+async function loadRuntime() {
+  let rt;
+  try {
+    const res = await fetch("/api/runtime");
+    rt = await res.json();
+  } catch {
+    return;
+  }
+  state.runtime = rt;
+  renderPills();
+
+  const info = $("modelInfo");
+  if (info && state.meta) {
+    info.innerHTML =
+      `<span>chat · ${escapeHtml(state.meta.chat_model)}</span>
+       <span>embed · ${escapeHtml(state.meta.embed_model)}</span>
+       <span>sunucu · pid ${rt.process_id}</span>`;
+  }
+
+  clearTimeout(runtimePollTimer);
+  if (rt.model_state === "loading" || rt.model_state === "not_loaded") {
+    runtimePollTimer = setTimeout(loadRuntime, 2500);
+  }
 }
 
 async function loadMeta() {
@@ -478,6 +591,7 @@ async function loadMeta() {
      <span>embed · ${escapeHtml(m.embed_model)}</span>`;
 
   renderPills();
+  loadRuntime();
 }
 
 /* ── PDF yükleme ──────────────────────────────────────────── */

@@ -17,6 +17,7 @@ indirmemiş biri de birim testlerini çalıştırabilir:
     pytest -m model            # yalnızca uçtan uca retrieval
 """
 
+import os
 import sqlite3
 import sys
 from pathlib import Path
@@ -26,6 +27,12 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+# `server` modülünü import etmek 2.7 GB'lık modeli yüklememeli. Sunucu bu
+# değişkeni *çalışma anında* okuduğu için burada, herhangi bir test modülü
+# import edilmeden önce ayarlanıyor. `setdefault` değil düz atama: testler
+# dışarıdan gelen bir ayara göre davranış değiştirmemeli.
+os.environ["PRELOAD_MODELS"] = "false"
 
 
 def _db_ready():

@@ -1,10 +1,13 @@
 """RAG çekirdeği: retrieval + LLM üretimi.
 
-Bu modül bilinçli olarak arayüzden (Streamlit) bağımsızdır. Böylece aynı
-mantık hem `app.py` (web) hem `cli_app.py` (terminal) tarafından, hiçbir UI
-kütüphanesi yüklemeye gerek kalmadan kullanılabilir. Önbellekleme modül
-seviyesindeki basit singleton'larla yapılır; Python modülleri `sys.modules`
-içinde tutulduğu için bu önbellek Streamlit'in her rerun'ında da korunur.
+Bu modül bilinçli olarak arayüzden bağımsızdır. Böylece aynı mantık hem
+`server.py` (web) hem `cli_app.py --direct` (terminal) tarafından, hiçbir UI
+kütüphanesi yüklemeye gerek kalmadan kullanılabilir.
+
+Model yaşam döngüsü burada **tutulmaz**: modeller `src/foundry_runtime.py`
+içindeki tek `FoundryRuntime` örneğine aittir. Bu ayrım bilinçli — eskiden
+buradaki `_clients = None` değişkeni kilitsizdi ve süreç başına ayrı bir model
+kopyası anlamına geliyordu (bkz. `docs/performance-investigation.md`).
 """
 
 import json
@@ -14,12 +17,23 @@ import re
 import sqlite3
 import time
 from collections import Counter
+from typing import Callable, Iterator, Optional
 
 import numpy as np
 from dotenv import load_dotenv
-from foundry_local_sdk import Configuration, FoundryLocalManager
 
 from src.chunking import chunk_pdf
+
+# `ModelNotReadyError` bilinçli olarak yeniden dışa aktarılıyor: `server.py` ve
+# `cli_app.py` onu bu modülden import ediyordu ve aynı sınıf nesnesi olduğu için
+# mevcut `except ModelNotReadyError` blokları çalışmaya devam eder.
+from src.foundry_runtime import (  # noqa: F401
+    FoundryRuntime,
+    GenerationSlot,
+    ModelNotReadyError,
+    default_client_loader,
+    default_manager_factory,
+)
 
 load_dotenv()
 
@@ -190,16 +204,15 @@ def lexical_scores(query, row_indices=None):
     return out
 
 
-class ModelNotReadyError(RuntimeError):
-    """Foundry Local modeli diskte yok veya yüklenemedi.
-
-    Ayrı bir tip olarak tanımlanmıştır ki arayüz katmanı bunu ham bir
-    stack trace yerine anlaşılır bir mesaja çevirebilsin.
-    """
-
-
-# ── Model istemcileri (modül seviyesinde önbellek) ───────────────
-_clients = None
+# ── Model çalışma zamanı (süreç başına tek örnek) ────────────────
+# Bu değişken bilinçli olarak modül seviyesinde: Python modülleri `sys.modules`
+# içinde tutulduğu için süreç boyunca tek örnek olmasını garantiler. Sürecin
+# *kendisi* birden fazlaysa (ör. `uvicorn --workers 2` ya da ayrıca çalışan bir
+# `cli_app.py --direct`) her birinin kendi kopyası olur — çözüm burada değil,
+# tek bir sunucu süreci çalıştırmakta.
+runtime = FoundryRuntime(
+    app_name=APP_NAME, chat_model=MODEL_NAME, embed_model=EMBED_MODEL
+)
 
 
 def get_manager():
@@ -208,64 +221,26 @@ def get_manager():
     Ayrı bir fonksiyon çünkü katalogla konuşmak (model var mı, diskte mi)
     modelleri belleğe almayı gerektirmiyor — oysa yükleme dakikalar sürüyor.
     """
-    config = Configuration(app_name=APP_NAME)
-    try:
-        FoundryLocalManager.initialize(config)
-    except Exception:
-        # Zaten initialize edilmişse SDK hata atar; bu durum sorun değil.
-        pass
-    return FoundryLocalManager.instance
+    return default_manager_factory(APP_NAME)
 
 
 def get_manager_and_clients():
-    """Foundry Local yöneticisini ve chat/embedding istemcilerini döndürür.
+    """(manager, chat_client, embed_client). İlk çağrıda modeller yüklenir.
 
-    İlk çağrıda modeller yüklenir (yavaş), sonraki çağrılar önbellekten gelir.
+    Geriye dönük uyumluluk için duruyor; yeni kod doğrudan `runtime` kullanmalı.
     """
-    global _clients
-    if _clients is not None:
-        return _clients
-
-    manager = get_manager()
-
-    embed_client = _load_client(manager, EMBED_MODEL, "embedding")
-    chat_client = _load_client(manager, MODEL_NAME, "chat")
-
-    _clients = (manager, chat_client, embed_client)
-    return _clients
-
-
-def _load_client(manager, alias, kind):
-    """Tek bir modeli yükleyip ilgili istemciyi döndürür."""
-    try:
-        model = manager.catalog.get_model(alias)
-        model.load()
-    except Exception as e:
-        raise ModelNotReadyError(
-            f"'{alias}' modeli yüklenemedi. Model diske indirilmemiş olabilir. "
-            f"Şu komutla indirebilirsin: python scripts/download_models.py\n"
-            f"Orijinal hata: {e}"
-        ) from e
-
-    if kind == "embedding":
-        return model.get_embedding_client()
-
-    if hasattr(model, "get_chat_client"):
-        return model.get_chat_client()
-    return model.create_chat_client()
+    return runtime.ensure_loaded()
 
 
 def models_ready():
     """Her iki modelin de diskte olup olmadığını yükleme yapmadan kontrol eder."""
-    manager = get_manager()
-    missing = []
-    for alias in (EMBED_MODEL, MODEL_NAME):
-        try:
-            if not manager.catalog.get_model(alias).is_cached:
-                missing.append(alias)
-        except Exception:
-            missing.append(alias)
-    return (len(missing) == 0), missing
+    ok, missing = runtime.missing_models()
+    return ok, (missing or [])
+
+
+def runtime_status(include_disk_check=False):
+    """Çalışma zamanının durum anlık görüntüsü. Model yüklemez."""
+    return runtime.get_status(include_disk_check=include_disk_check)
 
 
 # ── Vektör önbelleği ─────────────────────────────────────────────
@@ -324,7 +299,7 @@ def get_available_sources():
 # ── Retrieval ────────────────────────────────────────────────────
 def embed_text(text):
     """Tek bir metni normalize edilmiş vektöre çevirir."""
-    _, _, embed_client = get_manager_and_clients()
+    embed_client = runtime.get_embedding_client()
     vector = np.asarray(
         embed_client.generate_embedding(text).data[0].embedding, dtype=np.float32
     )
@@ -384,7 +359,7 @@ def ingest_single_pdf(pdf_path):
 
     Eklenen chunk sayısını döndürür.
     """
-    _, _, embed_client = get_manager_and_clients()
+    embed_client = runtime.get_embedding_client()
     chunks = chunk_pdf(pdf_path)
     pdf_file = os.path.basename(pdf_path)
 
@@ -808,33 +783,25 @@ def _describe_error(e):
 
 
 def load_chat_client(alias):
-    """Belirli bir modelin sohbet istemcisini yükler (global önbelleği bozmadan).
+    """Belirli bir modelin sohbet istemcisini yükler (paylaşımlı çalışma zamanını bozmadan).
 
     `MODEL_NAME` dışında bir modelle üretim yapmak için — model karşılaştırma
     deneyleri (`scripts/eval_models.py`) bunu kullanıyor. Normal akış hâlâ
-    `get_manager_and_clients()` üzerinden önbellekli istemciyi alır.
+    `runtime` üzerinden paylaşımlı istemciyi alır.
 
     Embedding modelini yüklemez: karşılaştırma betiği retrieval'i bir kez yapıp
     hazır prompt'ları alt süreçlere geçiriyor, orada yalnızca sohbet modeli lazım.
     """
-    return _load_client(get_manager(), alias, "chat")
+    return default_client_loader(get_manager(), alias, "chat")
 
 
-def stream_completion(messages, chat_client=None, model_name=None):
-    """Cevabı parça parça üretir; model kendini tekrar etmeye başlarsa erken durur.
+def _generate_deltas(chat_client, messages, model_name):
+    """Ayarları uygulayıp filtrelenmiş metin parçalarını üretir.
 
-    Streaming'in iki faydası var: kullanıcı ilk kelimeleri birkaç saniyede görür
-    (tamamını beklemek çok daha uzun), ve döngüye giren cevaplarda üretimi
-    tüketmeyi bırakarak beklemeyi kısaltırız.
-
-    `chat_client` verilmezse `MODEL_NAME` modelinin önbellekli istemcisi
-    kullanılır. Farklı bir modelle karşılaştırma yapmak için `load_chat_client()`
-    ile alınan istemci ve o modelin `model_name`'i geçilebilir — düşünme modu
-    kararı bu ada bakılarak veriliyor.
+    Üretim kilidi burada **alınmaz** — kilidin kapsamı `stream_completion`
+    tarafından belirlenir, böylece kilit yalnızca gerçekten modeli meşgul eden
+    işi çevreler.
     """
-    if chat_client is None:
-        _, chat_client, _ = get_manager_and_clients()
-        model_name = model_name or MODEL_NAME
     _apply_settings(chat_client)
 
     thinking = uses_thinking(model_name)
@@ -856,6 +823,41 @@ def stream_completion(messages, chat_client=None, model_name=None):
                 return
     except Exception as e:
         yield f"\n\n{_describe_error(e)}"
+
+
+def stream_completion(
+    messages,
+    chat_client=None,
+    model_name=None,
+    slot_callback: Optional[Callable[[GenerationSlot], None]] = None,
+) -> Iterator[str]:
+    """Cevabı parça parça üretir; model kendini tekrar etmeye başlarsa erken durur.
+
+    Streaming'in iki faydası var: kullanıcı ilk kelimeleri birkaç saniyede görür
+    (tamamını beklemek çok daha uzun), ve döngüye giren cevaplarda üretimi
+    tüketmeyi bırakarak beklemeyi kısaltırız.
+
+    `chat_client` verilmezse paylaşımlı çalışma zamanının istemcisi kullanılır
+    ve üretim **kilit altına alınır**: yerel çalışma zamanına aynı anda tek
+    üretim girer. Ölçüldü — iki üretim paralel koştuğunda ikisi de yavaşlıyor
+    (28 sn → 48 sn), yani paralellik burada kapasite değil kayıp üretiyor.
+    Bekleyen istek `slot_callback` ile sıra süresini öğrenir.
+
+    Farklı bir modelle karşılaştırma yapmak için `load_chat_client()` ile alınan
+    istemci ve o modelin `model_name`'i geçilebilir; o durumda kilit alınmaz
+    (karşılaştırma betiği zaten ayrı süreçlerde çalışıyor).
+    """
+    if chat_client is not None:
+        yield from _generate_deltas(chat_client, messages, model_name)
+        return
+
+    # Kilit, istemci alınmadan önce istenir: model henüz yüklenmemişse yükleme
+    # de tek seferde ve sırayla olsun.
+    with runtime.generation_slot() as slot:
+        if slot_callback is not None:
+            slot_callback(slot)
+        client = runtime.get_chat_client()
+        yield from _generate_deltas(client, messages, model_name or MODEL_NAME)
 
 
 def batch_stream(deltas, min_chars=None, max_delay=None):

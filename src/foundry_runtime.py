@@ -1,0 +1,359 @@
+"""Foundry Local model yaşam döngüsünün tek sahibi.
+
+Neden ayrı bir modül: modeller eskiden `rag_core` içinde modül seviyesindeki
+`_clients = None` değişkeninde tutuluyordu. Bu önbellek **sürece özeldir** ve iki
+somut soruna yol açıyordu:
+
+  1. `python cli_app.py` ile `uvicorn server:app` ayrı süreçlerdir, dolayısıyla
+     her biri qwen3-4b'nin *kendi kopyasını* yükler. Ölçüldü: tek süreç 4.3 GB
+     RSS tutuyor; iki süreç aynı anda üretim yaparken cevap süresi 31 saniyeden
+     78 saniyeye çıktı (bkz. `docs/performance-investigation.md`).
+  2. `if _clients is None: yükle` kalıbı kilitsizdi. İki istek aynı anda gelirse
+     ikisi de yüklemeye girebiliyordu.
+
+Bu modül üç şeyi garanti eder:
+
+  * **Süreç başına en fazla bir yükleme** — çift kontrollü kilit.
+  * **Aynı anda tek üretim** — yerel çalışma zamanı paylaşımlı; iki üretim
+    paralel koşunca ikisi de yavaşlıyor (ölçüm: 28 sn → 48 sn). Sıra bekleme
+    süresi ayrıca ölçülür.
+  * **Yükleme yapmayan durum sorgusu** — `/api/runtime` ve `/api/meta` modeli
+    belleğe almadan durum raporlayabilmeli.
+
+`rag_core` bu modüle bağımlıdır, tersi değil: burada retrieval veya prompt
+mantığı yoktur.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from contextlib import contextmanager
+from dataclasses import dataclass
+from typing import Any, Callable, Iterator, Optional
+
+from foundry_local_sdk import Configuration, FoundryLocalManager
+from foundry_local_sdk.exception import FoundryLocalException
+
+logger = logging.getLogger("ragapp.runtime")
+
+
+class ModelNotReadyError(RuntimeError):
+    """Foundry Local modeli diskte yok veya yüklenemedi.
+
+    Ayrı bir tip olarak tanımlanmıştır ki arayüz katmanı bunu ham bir stack
+    trace yerine anlaşılır bir mesaja çevirebilsin.
+    """
+
+
+# ── Durumlar ─────────────────────────────────────────────────────
+NOT_LOADED = "not_loaded"
+LOADING = "loading"
+READY = "ready"
+ERROR = "error"
+
+
+@dataclass(frozen=True)
+class GenerationSlot:
+    """Üretim kilidini tutan isteğe verilen ölçüm bilgisi."""
+
+    queue_wait_ms: float
+    acquired_at: float
+
+
+# ── Varsayılan SDK bağlantıları ──────────────────────────────────
+# Testlerde bunların yerine sahte (fake) sürümler geçirilir; böylece 2.7 GB'lık
+# modeli indirmeden eşzamanlılık sözleşmesi sınanabilir.
+
+def default_manager_factory(app_name: str) -> Any:
+    """Foundry Local yöneticisini döndürür. Model **yüklemez**.
+
+    SDK'nın `FoundryLocalManager` sınıfı singleton'dır ve ikinci kez
+    `initialize` çağrılırsa `FoundryLocalException` atar. Bu beklenen bir
+    durumdur (aynı süreçte ikinci kez çağrılmış), ama gerçek bir başlatma
+    hatasını yutmamak için istisna yalnızca singleton *gerçekten* kurulmuşsa
+    yok sayılır.
+    """
+    if FoundryLocalManager.instance is not None:
+        return FoundryLocalManager.instance
+
+    try:
+        FoundryLocalManager.initialize(Configuration(app_name=app_name))
+    except FoundryLocalException:
+        if FoundryLocalManager.instance is None:
+            raise
+
+    return FoundryLocalManager.instance
+
+
+def default_client_loader(manager: Any, alias: str, kind: str) -> Any:
+    """Tek bir modeli belleğe alıp ilgili istemciyi döndürür (yavaş)."""
+    try:
+        model = manager.catalog.get_model(alias)
+        model.load()
+    except Exception as e:  # SDK hataları tek bir tipte sarmalanmıyor
+        raise ModelNotReadyError(
+            f"'{alias}' modeli yüklenemedi. Model diske indirilmemiş olabilir. "
+            f"Şu komutla indirebilirsin: python scripts/download_models.py\n"
+            f"Orijinal hata: {e}"
+        ) from e
+
+    if kind == "embedding":
+        return model.get_embedding_client()
+
+    # SDK sürümleri arasında ad değişti; ikisini de destekliyoruz.
+    if hasattr(model, "get_chat_client"):
+        return model.get_chat_client()
+    return model.create_chat_client()
+
+
+class FoundryRuntime:
+    """Bir süreçteki Foundry Local istemcilerinin tek sahibi.
+
+    Bir uygulama süreci bundan **tek bir örnek** oluşturur (`rag_core.runtime`).
+    İkinci bir örnek ikinci bir model kopyası demektir.
+    """
+
+    def __init__(
+        self,
+        app_name: str,
+        chat_model: str,
+        embed_model: str,
+        manager_factory: Callable[[str], Any] = default_manager_factory,
+        client_loader: Callable[[Any, str, str], Any] = default_client_loader,
+    ) -> None:
+        self.app_name = app_name
+        self.chat_model = chat_model
+        self.embed_model = embed_model
+
+        self._manager_factory = manager_factory
+        self._client_loader = client_loader
+
+        # Yüklemeyi seri hale getirir. Yükleme dakikalar sürebildiği için durum
+        # okuyanlar bu kilidi beklememeli — onlar `_status_lock` kullanır.
+        self._load_lock = threading.Lock()
+        # Yalnızca alan yayınlama/okuma sırasında tutulur (mikrosaniyeler).
+        self._status_lock = threading.Lock()
+
+        self._manager: Optional[Any] = None
+        self._chat_client: Optional[Any] = None
+        self._embed_client: Optional[Any] = None
+
+        self._state = NOT_LOADED
+        self._error: Optional[str] = None
+        self._load_ms: Optional[float] = None
+        self._load_count = 0
+
+        # Üretim kapısı: yerel çalışma zamanına aynı anda tek üretim girer.
+        self._generation_lock = threading.Lock()
+        self._counter_lock = threading.Lock()
+        self._queued = 0
+        self._busy = False
+
+    # ── Durum ────────────────────────────────────────────────────
+    @property
+    def state(self) -> str:
+        with self._status_lock:
+            return self._state
+
+    @property
+    def load_count(self) -> int:
+        """Bu süreçte kaç kez model yüklendiği. Sözleşme: en fazla 1."""
+        with self._status_lock:
+            return self._load_count
+
+    def is_ready(self) -> bool:
+        return self.state == READY
+
+    def get_status(self, include_disk_check: bool = False) -> dict:
+        """Durum anlık görüntüsü. Model **yüklemez**.
+
+        `include_disk_check` verilirse katalogla konuşup modellerin diskte olup
+        olmadığına bakar. Bu dosya/servis erişimi gerektirebildiği için
+        varsayılan olarak kapalıdır — `/api/meta` gibi sık çağrılan uçlar hızlı
+        kalmalı.
+        """
+        with self._status_lock:
+            snapshot = {
+                "model_state": self._state,
+                "chat_model": self.chat_model,
+                "embedding_model": self.embed_model,
+                "models_loaded_in_process": (
+                    self._chat_client is not None and self._embed_client is not None
+                ),
+                "model_load_duration_ms": self._load_ms,
+                "model_load_count": self._load_count,
+                "error": self._error,
+            }
+
+        with self._counter_lock:
+            snapshot["generation_busy"] = self._busy
+            snapshot["queued_requests"] = self._queued
+
+        snapshot["models_cached_on_disk"] = (
+            self.models_cached() if include_disk_check else None
+        )
+        return snapshot
+
+    def models_cached(self) -> Optional[bool]:
+        """Her iki model de diskte mi? Yükleme yapmaz.
+
+        Katalog okunamazsa (Foundry Local kurulu değil) `None` döner — "hayır"
+        ile "bilmiyorum" farklı şeylerdir.
+        """
+        ok, missing = self.missing_models()
+        return ok if missing is not None else None
+
+    def missing_models(self) -> tuple[bool, Optional[list[str]]]:
+        """(hepsi diskte mi, eksik olanlar). Katalog okunamazsa (False, None)."""
+        try:
+            manager = self._manager_factory(self.app_name)
+        except Exception as e:  # noqa: BLE001 - SDK yok/başlatılamıyor
+            logger.warning("catalog_unavailable error=%s", type(e).__name__)
+            return False, None
+
+        missing = []
+        for alias in (self.embed_model, self.chat_model):
+            try:
+                if not manager.catalog.get_model(alias).is_cached:
+                    missing.append(alias)
+            except Exception:  # noqa: BLE001 - katalogda yoksa da "eksik"
+                missing.append(alias)
+        return (not missing), missing
+
+    # ── Yükleme ──────────────────────────────────────────────────
+    def ensure_loaded(self) -> tuple[Any, Any, Any]:
+        """(manager, chat_client, embed_client) döndürür; gerekiyorsa yükler.
+
+        Çift kontrollü kilit: hızlı yolda hiç kilit alınmaz; yükleme sürerken
+        gelen ikinci istek birincinin yüklediği istemcileri kullanır, ikinci bir
+        yükleme başlatmaz.
+        """
+        clients = self._published_clients()
+        if clients is not None:
+            return clients
+
+        with self._load_lock:
+            # Kilidi beklerken başka bir iş parçacığı yüklemiş olabilir.
+            clients = self._published_clients()
+            if clients is not None:
+                return clients
+            return self._load_now()
+
+    def _published_clients(self) -> Optional[tuple[Any, Any, Any]]:
+        with self._status_lock:
+            if self._chat_client is not None and self._embed_client is not None:
+                return (self._manager, self._chat_client, self._embed_client)
+        return None
+
+    def _load_now(self) -> tuple[Any, Any, Any]:
+        """`_load_lock` tutulurken çağrılır. Yarım yüklenmiş istemci yayınlamaz."""
+        with self._status_lock:
+            self._state = LOADING
+            self._error = None
+
+        logger.info(
+            "model_load_started chat=%s embed=%s", self.chat_model, self.embed_model
+        )
+        started = time.perf_counter()
+
+        try:
+            manager = self._manager_factory(self.app_name)
+            # Yerel değişkenler: ikisi de başarılı olmadan hiçbiri yayınlanmaz.
+            # Yoksa embedding yüklenip chat patladığında istemciler kısmen
+            # kurulmuş görünürdü.
+            embed_client = self._client_loader(manager, self.embed_model, "embedding")
+            chat_client = self._client_loader(manager, self.chat_model, "chat")
+        except Exception as e:
+            elapsed_ms = (time.perf_counter() - started) * 1000
+            with self._status_lock:
+                self._state = ERROR
+                self._error = str(e)
+                self._load_ms = None
+                self._manager = None
+                self._chat_client = None
+                self._embed_client = None
+            logger.error(
+                "model_load_failed duration_ms=%.0f error=%s",
+                elapsed_ms,
+                type(e).__name__,
+            )
+            raise
+
+        elapsed_ms = (time.perf_counter() - started) * 1000
+        with self._status_lock:
+            self._manager = manager
+            self._embed_client = embed_client
+            self._chat_client = chat_client
+            self._state = READY
+            self._error = None
+            self._load_ms = elapsed_ms
+            self._load_count += 1
+
+        logger.info("model_load_finished duration_ms=%.0f", elapsed_ms)
+        return (manager, chat_client, embed_client)
+
+    def get_chat_client(self) -> Any:
+        return self.ensure_loaded()[1]
+
+    def get_embedding_client(self) -> Any:
+        return self.ensure_loaded()[2]
+
+    def warm_up(self) -> dict:
+        """Modelleri şimdi yükler; hatayı yutup duruma yazar.
+
+        Arka plan iş parçacığından çağrıldığı için istisna fırlatmaz — kimse
+        yakalamazdı. Sonuç `get_status()` üzerinden görünür.
+        """
+        try:
+            self.ensure_loaded()
+        except Exception as e:  # noqa: BLE001 - durum zaten ERROR'a yazıldı
+            logger.warning("warmup_failed error=%s", type(e).__name__)
+        return self.get_status()
+
+    def start_background_warm_up(self) -> Optional[threading.Thread]:
+        """Yüklemeyi arka planda başlatır ve hemen döner.
+
+        Zaten yüklüyse ya da yükleme sürüyorsa yeni iş parçacığı açmaz: aynı
+        `_load_lock` üzerinde beklemek boşuna bir iş parçacığı demek olurdu.
+        """
+        if self.state in (READY, LOADING):
+            return None
+
+        thread = threading.Thread(
+            target=self.warm_up, name="foundry-warmup", daemon=True
+        )
+        thread.start()
+        return thread
+
+    # ── Üretim kapısı ────────────────────────────────────────────
+    @contextmanager
+    def generation_slot(self) -> Iterator[GenerationSlot]:
+        """Üretim kilidini alır; sıra bekleme süresini ölçer.
+
+        Kilit **her durumda** `finally` içinde bırakılır: hata, iptal ya da
+        jeneratörün kapatılması sonraki isteği bloke etmemeli.
+        """
+        entered = time.perf_counter()
+        with self._counter_lock:
+            self._queued += 1
+
+        try:
+            self._generation_lock.acquire()
+        except BaseException:
+            with self._counter_lock:
+                self._queued -= 1
+            raise
+
+        with self._counter_lock:
+            self._queued -= 1
+            self._busy = True
+
+        wait_ms = (time.perf_counter() - entered) * 1000
+        try:
+            yield GenerationSlot(queue_wait_ms=wait_ms, acquired_at=time.perf_counter())
+        finally:
+            with self._counter_lock:
+                self._busy = False
+            self._generation_lock.release()
