@@ -255,6 +255,25 @@ function setBusy(busy) {
   btn.setAttribute("aria-label", busy ? "Üretimi durdur" : "Gönder");
 }
 
+/* Sunucuya gönderilecek sohbet geçmişi.
+ *
+ * Saf fonksiyon — DOM'a dokunmaz, bu yüzden testten doğrudan çağrılabilir
+ * (`tests/test_web.py` bunu Node ile koşuyor).
+ *
+ * Son mesaj atılır: o, az önce eklenen ve şu an sorulan sorudur; sunucuya ayrı
+ * bir alanda gidiyor. Başarısız mesajlar da atılır — içerikleri arayüz için
+ * üretilmiş HTML bildirimleridir ("<b>Hata</b>Model yanıt üretemedi.") ve modele
+ * gönderilirse prompt'a arayüz metni karışır; üstelik ortada modelin ürettiği
+ * bir cevap yoktur. Kullanıcı turları ve reddedilen (ama gerçek) cevaplar
+ * geçmişte kalır: takip soruları onlara dayanıyor.
+ */
+function buildHistory(messages) {
+  return messages
+    .slice(0, -1)
+    .filter((m) => !m.failed)
+    .map((m) => ({ role: m.role, content: m.content }));
+}
+
 async function ask(question) {
   if (state.busy) return;
 
@@ -319,9 +338,7 @@ async function ask(question) {
       body: JSON.stringify({
         question,
         session_id: state.sessionId,
-        history: state.messages
-          .slice(0, -1)
-          .map((m) => ({ role: m.role, content: m.content })),
+        history: buildHistory(state.messages),
         severities: [...state.severities],
         sources: [...state.sources],
       }),
@@ -376,10 +393,14 @@ async function ask(question) {
           metrics = ev;
         } else if (ev.type === "error") {
           failed = true;
-          text = ev.kind === "model"
+          const notice = ev.kind === "model"
             ? `<b>Modeller hazır değil</b>${escapeHtml(ev.message)}
                <br><br>İndirmek için: <code>python scripts/download_models.py</code>`
             : `<b>Hata</b>${escapeHtml(ev.message)}`;
+          // Üretim ortasında hata gelirse akmış metni atmıyoruz — kullanıcı onu
+          // zaten okudu. Ama cevap "başarılı" sayılmaz: `failed` işaretli olduğu
+          // için kaynaklar iliştirilmez ve sunucu metriğinde generated=false.
+          text = text ? renderMd(text) + notice : notice;
         }
       }
     }

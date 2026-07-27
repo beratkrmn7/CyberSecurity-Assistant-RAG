@@ -6,6 +6,8 @@ dosya adı temizleme test ediliyor.
 """
 
 import json
+import time
+import uuid
 
 import pytest
 from fastapi import HTTPException
@@ -28,7 +30,16 @@ def sse_events(response):
 
 
 def ask(question, **extra):
-    payload = {"question": question, "session_id": "test-oturum"}
+    """Her çağrı **kendi oturumunda** koşar.
+
+    Sabit bir `session_id` gizli bir sıra bağımlılığı yaratıyordu: sunucu her
+    cevabın chunk'larını oturuma yazıyor ve içeriksiz bir sorgu ("cevap ver")
+    bağlam varsa meşru bir takip sorusuna dönüşüyor. Böylece daha önce koşan bir
+    testin bıraktığı bağlam, sonraki bir testte reddedilmesi beklenen sorgunun
+    üretime girmesine yol açıyordu (yalnızca tam süitte, dosya sırasına bağlı).
+    Oturum sürekliliği gereken testler `session_id`'yi açıkça geçebilir.
+    """
+    payload = {"question": question, "session_id": f"test-{uuid.uuid4().hex[:8]}"}
     payload.update(extra)
     return client.post("/api/ask", json=payload)
 
@@ -133,6 +144,66 @@ def test_runtime_yerel_dosya_yolu_sizdirmaz():
     ham = client.get("/api/runtime").text
     for kalip in ("C:\\", "/home/", "\\Users\\", "site-packages"):
         assert kalip not in ham, f"yanıt yerel yol içeriyor: {kalip}"
+
+
+def test_runtime_sdk_hata_metnini_disari_vermez(monkeypatch):
+    """Yükleme patladığında ham SDK metni **yanıta** girmemeli.
+
+    Gerçek bir Foundry hatası kurulum dizinini, kullanıcı adını ve
+    `site-packages` yolunu içerebiliyor. `/api/runtime` tanılama için herkese
+    açık bir uç nokta; ayrıntı log'da kalmalı, yanıtta sabit bir kod olmalı.
+    """
+    from src.foundry_runtime import FoundryRuntime
+
+    sizinti = (
+        r"OSError: [WinError 126] C:\Users\berat\proje\venv\Lib\site-packages"
+        r"\foundry_local\onnx.dll; /home/ci/.cache/qwen3-4b bulunamadı"
+    )
+
+    def patlayan_yukleyici(manager, alias, kind):
+        raise RuntimeError(sizinti)
+
+    hatali_runtime = FoundryRuntime(
+        app_name="test-app",
+        chat_model="sahte-chat",
+        embed_model="sahte-embed",
+        manager_factory=lambda name: object(),
+        client_loader=patlayan_yukleyici,
+    )
+    hatali_runtime.warm_up()  # hata fırlatmaz, durumu ERROR yapar
+    monkeypatch.setattr(server, "runtime", hatali_runtime)
+
+    yanit = client.get("/api/runtime")
+    data = yanit.json()
+
+    assert data["model_state"] == "error"
+    assert data["error_code"] == "MODEL_LOAD_FAILED"
+    assert "log" in data["error"].lower() or "doctor" in data["error"].lower()
+    for kalip in ("C:\\", "/home/", "site-packages", "onnx.dll", "WinError", "Traceback"):
+        assert kalip not in yanit.text, f"yanıt iç ayrıntı sızdırıyor: {kalip}"
+
+    # Ayrıntı yalnızca sunucu tarafında duruyor olmalı.
+    assert "site-packages" in hatali_runtime.get_internal_error()
+
+
+def test_model_hazir_degil_hatasi_akista_da_sizdirmaz(monkeypatch):
+    """Aynı gizleme SSE `error` olayı için de geçerli olmalı."""
+    from src.rag_core import ModelNotReadyError
+
+    def patlayan_prepare(*a, **k):
+        raise ModelNotReadyError(
+            r"chat modeli yüklenemedi: C:\Users\berat\site-packages\foundry\x.dll"
+        )
+
+    monkeypatch.setattr(server, "prepare_query", patlayan_prepare)
+
+    yanit = ask("Lazarus grubu hangi teknikleri kullanıyor?")
+    olaylar = sse_events(yanit)
+    hata = next(e for e in olaylar if e["type"] == "error")
+
+    assert hata["kind"] == "model"
+    for kalip in ("C:\\", "site-packages", "x.dll"):
+        assert kalip not in yanit.text, f"akış iç ayrıntı sızdırıyor: {kalip}"
 
 
 def test_warmup_durum_dondurur():
@@ -258,33 +329,39 @@ def test_temizlenen_ad_hicbir_zaman_ayirici_icermez():
 # sunucunun kendi muhasebesi: hangi aşama olayları çıkıyor, süreler hangi
 # noktadan itibaren sayılıyor, kilit alınıyor mu.
 
-@pytest.fixture
-def sahte_uretim(monkeypatch):
-    """`prepare_query` ve `stream_completion`'ı sahteleriyle değiştirir."""
+def _sahte_prepare(*_a, **_k):
+    """Retrieval sonucunu taklit eder; kendisi model istemcisi almaz."""
+    return {
+        "ready": True,
+        "messages": [{"role": "user", "content": "soru"}],
+        "sources": [
+            {"source": "nvd", "id": "CVE-1", "severity": "CRITICAL", "score": 0.51}
+        ],
+        "chunks": [(0.51, "nvd", "CVE-1", "CRITICAL", "metin")],
+        "below_threshold": False,
+        "used_embedding": True,
+    }
+
+
+def _sahte_runtime(client_loader=None):
     from src.foundry_runtime import FoundryRuntime
 
-    sahte_runtime = FoundryRuntime(
+    return FoundryRuntime(
         app_name="test-app",
         chat_model="sahte-chat",
         embed_model="sahte-embed",
         manager_factory=lambda name: object(),
-        client_loader=lambda manager, alias, kind: f"client::{alias}",
+        client_loader=client_loader
+        or (lambda manager, alias, kind: f"client::{alias}"),
     )
-    monkeypatch.setattr(server, "runtime", sahte_runtime)
 
-    monkeypatch.setattr(
-        server,
-        "prepare_query",
-        lambda *a, **k: {
-            "ready": True,
-            "messages": [{"role": "user", "content": "soru"}],
-            "sources": [
-                {"source": "nvd", "id": "CVE-1", "severity": "CRITICAL", "score": 0.51}
-            ],
-            "chunks": [(0.51, "nvd", "CVE-1", "CRITICAL", "metin")],
-            "below_threshold": False,
-        },
-    )
+
+@pytest.fixture
+def sahte_uretim(monkeypatch):
+    """`prepare_query` ve `stream_completion`'ı sahteleriyle değiştirir."""
+    sahte_runtime = _sahte_runtime()
+    monkeypatch.setattr(server, "runtime", sahte_runtime)
+    monkeypatch.setattr(server, "prepare_query", _sahte_prepare)
     monkeypatch.setattr(
         server, "stream_completion", lambda *a, **k: iter(["Lazarus ", "phishing."])
     )
@@ -345,15 +422,298 @@ def test_uretim_hatasi_kilidi_bloke_etmez(sahte_uretim, monkeypatch):
     assert events[-1]["generated"] is True
 
 
-def test_model_yukleme_durumu_dogru_raporlanir(sahte_uretim):
-    """İlk istek yüklemeyi bekler, ikincisi beklemez."""
+# ── Model yükleme muhasebesi ─────────────────────────────────────
+# Düzeltilen hata: alanın anlamı "istek başladığında çalışma zamanı hazır
+# değildi" idi. Bu yüzden soğuk bir sunucuda **içerik kapısında reddedilen**
+# ("cevap ver") bir soru da model yüklediğini raporluyordu — oysa o istek ne
+# embedding ne de sohbet istemcisine dokunuyor. Artık iki ayrı soru var:
+# yüklemeyi bu istek mi *başlattı*, yoksa yalnızca *bekledi* mi.
+
+def test_ilk_alakali_soru_yuklemeyi_baslattigini_raporlar(sahte_uretim):
+    metrics = sse_events(ask("Lazarus grubu hangi teknikleri kullanıyor?"))[-1]
+
+    assert metrics["triggered_model_load"] is True
+    assert metrics["waited_for_model_load"] is True
+    # Sahte yükleyici anında döndüğü için süre 0.1 ms'in altında kalabilir;
+    # sürenin gerçekten ölçüldüğü aşağıda yavaş yükleyiciyle sınanıyor.
+    assert metrics["model_load_ms"] >= 0
+
+
+def test_yukleme_suresi_gercekten_olculur(monkeypatch):
+    """`model_load_ms` isteğin yükleme için beklediği süredir, sabit değil."""
+    from src.foundry_runtime import FoundryRuntime
+
+    def yavas_yukleyici(manager, alias, kind):
+        time.sleep(0.1)
+        return f"client::{alias}"
+
+    yavas_runtime = FoundryRuntime(
+        app_name="test-app",
+        chat_model="sahte-chat",
+        embed_model="sahte-embed",
+        manager_factory=lambda name: object(),
+        client_loader=yavas_yukleyici,
+    )
+    monkeypatch.setattr(server, "runtime", yavas_runtime)
+    monkeypatch.setattr(server, "prepare_query", _sahte_prepare)
+    monkeypatch.setattr(server, "stream_completion", lambda *a, **k: iter(["cevap"]))
+
+    metrics = sse_events(ask("Lazarus grubu hangi teknikleri kullanıyor?"))[-1]
+
+    # İki model 0.1'er saniyede yükleniyor.
+    assert metrics["triggered_model_load"] is True
+    assert metrics["model_load_ms"] >= 150, metrics["model_load_ms"]
+    assert metrics["total_ms"] >= metrics["model_load_ms"]
+
+
+def test_isinmis_istek_yukleme_raporlamaz(sahte_uretim):
+    sse_events(ask("Lazarus grubu hangi teknikleri kullanıyor?"))  # ısıtma
+    metrics = sse_events(ask("Lazarus grubu hangi teknikleri kullanıyor?"))[-1]
+
+    assert metrics["triggered_model_load"] is False
+    assert metrics["waited_for_model_load"] is False
+    assert metrics["model_load_ms"] == 0
+    assert sahte_uretim.load_count == 1, "model süreçte birden fazla kez yüklendi"
+
+
+def test_iceriksiz_soru_soguk_sunucuda_yukleme_iddia_etmez(monkeypatch):
+    """Asıl regresyon: "cevap ver" modele hiç dokunmuyor.
+
+    `prepare_query` **sahtelenmiyor** — içerik kapısının gerçek reddi ölçülüyor.
+    Çalışma zamanı bilinçli olarak soğuk bırakılıyor: eski kod burada yalnızca
+    "hazır mıydı" diye baktığı için reddedilen soruyu da yükleme yapmış gibi
+    raporluyordu.
+    """
+    from src.foundry_runtime import FoundryRuntime
+
+    soguk_runtime = FoundryRuntime(
+        app_name="test-app",
+        chat_model="sahte-chat",
+        embed_model="sahte-embed",
+        manager_factory=lambda name: object(),
+        client_loader=lambda manager, alias, kind: f"client::{alias}",
+    )
+    monkeypatch.setattr(server, "runtime", soguk_runtime)
+
+    # Kendi oturumu: içeriksiz bir sorgu **bağlam varsa** meşru bir takip
+    # sorusudur ("açıkla" + önceki kayıtlar) ve o zaman üretime girer. Burada
+    # ölçülen şey bağlamsız red, o yüzden başka testlerin oturum belleği
+    # miras alınmamalı.
+    metrics = sse_events(ask("cevap ver", session_id="soguk-red-oturumu"))[-1]
+
+    assert metrics["triggered_model_load"] is False
+    assert metrics["waited_for_model_load"] is False
+    assert metrics["model_load_ms"] == 0
+    assert metrics["generated"] is False
+    # Ölçüm doğru çünkü gerçekten hiçbir yükleme olmadı.
+    assert soguk_runtime.load_count == 0
+    assert soguk_runtime.state == "not_loaded"
+
+
+def test_arka_plan_isinmasini_bekleyen_istek_baslatan_gorunmez(monkeypatch):
+    """Isınma zaten sürerken gelen istek *bekler* ama *başlatmaz*.
+
+    İkisini tek alanda toplamak ölçümü bozuyordu: arka planda ısınan bir
+    sunucuda ilk soru, yükleme maliyetini kendisi doğurmuş gibi görünüyordu.
+    """
+    import threading
+
+    from src.foundry_runtime import FoundryRuntime
+
+    yuklemede = threading.Event()
+
+    def yavas_yukleyici(manager, alias, kind):
+        yuklemede.set()
+        time.sleep(0.2)
+        return f"client::{alias}"
+
+    yavas_runtime = FoundryRuntime(
+        app_name="test-app",
+        chat_model="sahte-chat",
+        embed_model="sahte-embed",
+        manager_factory=lambda name: object(),
+        client_loader=yavas_yukleyici,
+    )
+    monkeypatch.setattr(server, "runtime", yavas_runtime)
+    monkeypatch.setattr(
+        server,
+        "prepare_query",
+        lambda *a, **k: {
+            "ready": True,
+            "messages": [{"role": "user", "content": "soru"}],
+            "sources": [],
+            "chunks": [],
+            "below_threshold": False,
+            "used_embedding": True,
+        },
+    )
+    monkeypatch.setattr(server, "stream_completion", lambda *a, **k: iter(["cevap"]))
+
+    # Isınma isteğin *öncesinde* başlıyor.
+    yavas_runtime.start_background_warm_up()
+    yuklemede.wait(timeout=5)
+
+    metrics = sse_events(ask("Lazarus grubu hangi teknikleri kullanıyor?"))[-1]
+
+    assert metrics["waited_for_model_load"] is True, "bekleme raporlanmadı"
+    assert metrics["triggered_model_load"] is False, (
+        "arka planda başlayan yükleme isteğe fatura edildi"
+    )
+    assert yavas_runtime.load_count == 1
+
+
+def test_es_zamanli_iki_soguk_istekte_tek_baslatan_var(monkeypatch):
+    """**Asıl regresyon.** Aynı anda gelen iki soğuk istek, tek yükleme sahibi.
+
+    Eski mantık sahipliği zaman damgasından çıkarıyordu ("yükleme penceresi bu
+    isteğin başlangıcından sonra mı başladı"). Aynı anda gelen iki soğuk istek
+    de yükleme başlamadan önce başladığı için **ikisi de** `triggered` diyordu;
+    oysa `_load_lock` gereği yalnızca biri yüklemeyi çalıştırır.
+
+    Yükleme bilinçli olarak retrieval sırasında tetikleniyor: üretim kapısı
+    dışında kaldığı için iki istek gerçekten aynı anda yarışır (üretim kilidinin
+    içinde olsaydı ikinci istek zaten hazır bir çalışma zamanı bulurdu).
+    """
+    import threading
+
+    kapi = threading.Barrier(2)
+
+    def yavas_yukleyici(manager, alias, kind):
+        time.sleep(0.15)
+        return f"client::{alias}"
+
+    yavas_runtime = _sahte_runtime(client_loader=yavas_yukleyici)
+
+    def eszamanli_prepare(*a, **k):
+        # İki istek burada buluşur, sonra ikisi birden yüklemeye koşar.
+        kapi.wait(timeout=5)
+        server.runtime.get_embedding_client()
+        return _sahte_prepare()
+
+    monkeypatch.setattr(server, "runtime", yavas_runtime)
+    monkeypatch.setattr(server, "prepare_query", eszamanli_prepare)
+    monkeypatch.setattr(server, "stream_completion", lambda *a, **k: iter(["cevap"]))
+
+    sonuclar = []
+    sonuc_kilidi = threading.Lock()
+
+    def istek():
+        metrics = sse_events(ask("Lazarus grubu hangi teknikleri kullanıyor?"))[-1]
+        with sonuc_kilidi:
+            sonuclar.append(metrics)
+
+    threads = [threading.Thread(target=istek) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=20)
+
+    assert len(sonuclar) == 2, "istekler tamamlanmadı"
+    baslatanlar = [m for m in sonuclar if m["triggered_model_load"]]
+    assert len(baslatanlar) == 1, (
+        f"{len(baslatanlar)} istek yüklemeyi başlattığını raporladı"
+    )
+    # İkisi de yüklemeyi bekledi: biri yükledi, diğeri kilitte bekledi.
+    assert all(m["waited_for_model_load"] for m in sonuclar)
+    assert all(m["model_load_ms"] > 0 for m in sonuclar)
+    assert yavas_runtime.load_count == 1, "model birden fazla kez yüklendi"
+
+
+def test_geriye_donuk_alan_bekleme_anlamini_tasir(sahte_uretim):
+    """`model_was_loaded_for_request` korundu; anlamı artık "bekledi mi"."""
     ilk = sse_events(ask("Lazarus grubu hangi teknikleri kullanıyor?"))[-1]
     ikinci = sse_events(ask("Lazarus grubu hangi teknikleri kullanıyor?"))[-1]
 
-    assert ilk["model_was_loaded_for_request"] is True
-    assert ilk["model_load_ms"] > 0
-    assert ikinci["model_was_loaded_for_request"] is False, (
-        "ısınmış istek model yüklediğini raporluyor"
+    assert ilk["model_was_loaded_for_request"] == ilk["waited_for_model_load"] is True
+    assert ikinci["model_was_loaded_for_request"] is False
+
+
+# ── Üretim hatası (gerçek `stream_completion` yolundan) ──────────
+# Kasıtlı olarak `server.stream_completion` sahtelenmiyor: sahtelenirse
+# `_generate_deltas` içindeki "hatayı metne çevirme" regresyonu geri geldiğinde
+# test yine geçerdi. Burada yalnızca SDK istemcisi sahte.
+
+@pytest.fixture
+def patlayan_model(monkeypatch):
+    """Üretim sırasında SDK hatası veren bir çalışma zamanı kurar."""
+    from src.foundry_runtime import FoundryRuntime
+
+    from tests.test_generation import PatlayanIstemci
+
+    sahte_runtime = FoundryRuntime(
+        app_name="test-app",
+        chat_model="sahte-chat",
+        embed_model="sahte-embed",
+        manager_factory=lambda name: object(),
+        client_loader=lambda manager, alias, kind: PatlayanIstemci(),
     )
-    assert ikinci["model_load_ms"] == 0
-    assert sahte_uretim.load_count == 1, "model süreçte birden fazla kez yüklendi"
+    monkeypatch.setattr(server, "runtime", sahte_runtime)
+    monkeypatch.setattr(
+        server,
+        "prepare_query",
+        lambda *a, **k: {
+            "ready": True,
+            "messages": [{"role": "user", "content": "soru"}],
+            "sources": [
+                {"source": "nvd", "id": "CVE-1", "severity": "CRITICAL", "score": 0.51}
+            ],
+            "chunks": [(0.51, "nvd", "CVE-1", "CRITICAL", "metin")],
+            "below_threshold": False,
+            "used_embedding": True,
+        },
+    )
+    return sahte_runtime
+
+
+def test_uretim_hatasi_error_olayi_yayinlar(patlayan_model):
+    olaylar = sse_events(ask("Lazarus grubu hangi teknikleri kullanıyor?"))
+    hata = next(e for e in olaylar if e["type"] == "error")
+
+    assert hata["kind"] == "generation"
+    assert hata["message"] == "Model yanıt üretemedi."
+    assert hata["request_id"]
+
+
+def test_uretim_hatasi_basarili_cevap_gibi_gorunmez(patlayan_model):
+    """Asıl regresyon: hata token olarak akıyor ve `generated: true` oluyordu."""
+    olaylar = sse_events(ask("Lazarus grubu hangi teknikleri kullanıyor?"))
+    tipler = [e["type"] for e in olaylar]
+    metrics = olaylar[-1]
+
+    assert "done" not in tipler, "başarısız üretim tamamlanmış cevap yayınladı"
+    assert metrics["type"] == "metrics"
+    assert metrics["generated"] is False
+    assert metrics["generation_failed"] is True
+
+
+def test_uretim_hatasi_yerel_yol_sizdirmaz(patlayan_model):
+    yanit = ask("Lazarus grubu hangi teknikleri kullanıyor?")
+
+    for kalip in ("C:\\", "site-packages", "onnx.dll", "WinError", "Traceback"):
+        assert kalip not in yanit.text, f"akış iç ayrıntı sızdırıyor: {kalip}"
+
+
+def test_uretim_hatasi_kilidi_birakir(patlayan_model):
+    ask("Lazarus grubu hangi teknikleri kullanıyor?")
+
+    durum = patlayan_model.get_status()
+    assert durum["generation_busy"] is False
+    assert durum["queued_requests"] == 0
+
+
+def test_uretim_hatasindan_sonraki_istek_calisir(patlayan_model, monkeypatch):
+    """Bir başarısızlık sunucuyu kilitlememeli."""
+    ask("Lazarus grubu hangi teknikleri kullanıyor?")
+
+    monkeypatch.setattr(server, "stream_completion", lambda *a, **k: iter(["tamam"]))
+    olaylar = sse_events(ask("Lazarus grubu hangi teknikleri kullanıyor?"))
+
+    assert olaylar[-1]["generated"] is True
+    assert olaylar[-1]["generation_failed"] is False
+
+
+def test_basarili_cevapta_hata_isareti_yok(sahte_uretim):
+    metrics = sse_events(ask("Lazarus grubu hangi teknikleri kullanıyor?"))[-1]
+
+    assert metrics["generation_failed"] is False
+    assert metrics["generated"] is True

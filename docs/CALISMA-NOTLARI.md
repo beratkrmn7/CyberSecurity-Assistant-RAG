@@ -123,7 +123,29 @@ sebepti, ama tek sebep değildi. Ölçüm iki şey daha ortaya çıkardı:
    raporluyor.
 
 Ayrıca çürüyen bir hipotez: **"gecikme HTML/SSE taşımasından geliyor"** —
-ölçüldü, taşıma yükü istek başına 3-21 ms, toplam sürenin %0.05'i.
+ölçüldü, taşıma yükü istek başına 3.3-31.6 ms (medyan 7.2 ms), toplam sürenin
+binde birinden azı.
+
+**Takip turu (2026-07-27, `fix/performance-followup-correctness`).** İlk turun
+kodu gözden geçirildiğinde ölçümün ve hata raporlamasının doğruluğunu bozan dört
+kusur bulundu; hiçbiri retrieval/model davranışına dokunmuyor:
+
+1. `scripts/run_app.py` işçi sayısını `None` geçiyordu → `WEB_CONCURRENCY`
+   ayarlıysa çok işçi (çok model kopyası) açılabilirdi. Artık `workers=1`.
+2. Üretim istisnası **metne çevriliyordu**; sunucu bunu başarılı cevap sanıp
+   `generated: true` raporluyor, kaynak iliştiriyor ve SDK hata metnini
+   tarayıcıya yolluyordu. Artık tipli `GenerationFailedError` →
+   `generated: false`, `generation_failed: true`.
+3. `/api/runtime` yükleme hatasında ham SDK metnini (dosya yolu içerebilir)
+   yayınlıyordu. Artık iç/dış hata ayrı; dışarı sabit `MODEL_LOAD_FAILED`.
+4. Model yükleme metriği "istek başlarken hazır mıydı" demekti; soğuk sunucuda
+   reddedilen içeriksiz sorgu bile yükleme yaptığını raporluyordu. Artık
+   `triggered_model_load` / `waited_for_model_load` ayrı.
+
+Ayrıca dokümanlardaki fazla iddialı ifadeler düzeltildi (ikinci model kopyası
+"imkânsız" değil, varsayılan yolda oluşmuyor; ısınmış süre tek bir "30 sn" değil
+25.6-52.2 sn aralığı, medyan 37.5 sn; WinML denenmedi) ve GitHub Actions CI
+eklendi (`compileall` + `pytest -m "not model"`; model testleri CI'de koşmaz).
 
 Yapılanlar: `src/foundry_runtime.py` (kilitli tek yükleme + üretim kapısı),
 açılışta arka plan ısınması (`PRELOAD_MODELS`, ölçüm: 16.8 sn'de hazır, sayfa

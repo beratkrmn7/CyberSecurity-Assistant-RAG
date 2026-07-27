@@ -29,6 +29,7 @@ from src.chunking import chunk_pdf
 # mevcut `except ModelNotReadyError` blokları çalışmaya devam eder.
 from src.foundry_runtime import (  # noqa: F401
     FoundryRuntime,
+    GenerationFailedError,
     GenerationSlot,
     ModelNotReadyError,
     default_client_loader,
@@ -580,7 +581,15 @@ def prepare_query(
             "answer": "Lütfen bir soru yaz.",
             "sources": [],
             "below_threshold": False,
+            "used_embedding": False,
         }
+
+    # Embedding istemcisine gerçekten dokunulup dokunulmadığını çağırana
+    # bildiriyoruz: sunucu model yükleme metriklerini buna göre dolduruyor.
+    # Varsayılan False, çünkü iki yol embedding hesaplamadan da buraya kadar
+    # gelebiliyor: içeriksiz ama bağlamı olan takip soruları önceki turun
+    # kayıtlarına döner ve hiçbir model istemcisi kullanmaz.
+    used_embedding = False
 
     # ── İçeriksiz sorgu kapısı ───────────────────────────────────
     # "cevap ver", "nasılsın", "açıkla" gibi sorgular hiçbir konu belirtmiyor.
@@ -605,8 +614,10 @@ def prepare_query(
                 ),
                 "sources": [],
                 "below_threshold": False,
+                "used_embedding": False,
             }
     else:
+        used_embedding = True
         ranked = retrieve_for_question(question, chat_history, severities, sources)
 
         if not ranked:
@@ -617,6 +628,7 @@ def prepare_query(
                 "oluşturmayı dene.",
                 "sources": [],
                 "below_threshold": False,
+                "used_embedding": True,
             }
 
         # Eşiğin altındaki sonuçlarla LLM'i hiç çağırmıyoruz: hem uydurma riskini
@@ -642,6 +654,7 @@ def prepare_query(
                 ),
                 "sources": [],
                 "below_threshold": True,
+                "used_embedding": True,
             }
 
     context, source_list = _build_context(top_chunks)
@@ -669,6 +682,7 @@ Bağlamdaki bilgilere dayanarak kısa ve öz bir Türkçe yanıt ver (en fazla 4
         # çağıran bunu bir sonraki turda `previous_chunks` olarak geçirir.
         "chunks": top_chunks,
         "below_threshold": False,
+        "used_embedding": used_embedding,
     }
 
 
@@ -772,7 +786,12 @@ def _raw_deltas(chat_client, messages):
 
 
 def _describe_error(e):
-    """Hata mesajını uydurmadan, gerçek tipiyle birlikte raporlar."""
+    """Hata mesajını uydurmadan, gerçek tipiyle birlikte raporlar.
+
+    **Yalnızca yerel arayüzler için** (`cli_app.py --direct`, `answer_query`).
+    İstisna metni dosya yolu içerebildiği için HTTP yanıtına konmamalı; sunucu
+    bunun yerine `GenerationFailedError.PUBLIC_MESSAGE` gönderir.
+    """
     return (
         f"Model yanıt üretemedi.\n\n"
         f"Hata türü: `{type(e).__name__}`\n\n"
@@ -822,7 +841,12 @@ def _generate_deltas(chat_client, messages, model_name):
                 yield TRUNCATION_NOTE
                 return
     except Exception as e:
-        yield f"\n\n{_describe_error(e)}"
+        # Hata **metne çevrilmiyor**. Eskiden burada `yield _describe_error(e)`
+        # vardı ve bu, başarısız üretimi normal bir token gibi akışa yazıyordu:
+        # sunucu token gördüğü için cevabı başarılı sayıp `generated: true`
+        # raporluyordu. Tipli hata, çağıranın başarısızlığı görmesini zorunlu
+        # kılıyor.
+        raise GenerationFailedError(e) from e
 
 
 def stream_completion(
@@ -899,9 +923,21 @@ def answer_query(
             "below_threshold": prepared["below_threshold"],
         }
 
-    answer = "".join(stream_completion(prepared["messages"])).strip()
+    try:
+        answer = "".join(stream_completion(prepared["messages"])).strip()
+    except GenerationFailedError as e:
+        # Başarısız üretim başarılı bir cevap gibi dönmemeli; kaynak da
+        # gösterilmemeli — ortada o kaynaklara dayanan bir cevap yok.
+        return {
+            "answer": _describe_error(e.original),
+            "sources": [],
+            "below_threshold": False,
+            "generation_failed": True,
+        }
+
     return {
         "answer": answer or "Cevap üretilemedi.",
         "sources": prepared["sources"],
         "below_threshold": False,
+        "generation_failed": False,
     }

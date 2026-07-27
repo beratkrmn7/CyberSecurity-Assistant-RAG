@@ -45,13 +45,25 @@ eskiden `rag_core` içinde kilitsiz bir modül değişkeninde tutuluyordu ve bu 
 31 saniyeden 78 saniyeye çıkıyordu. Ayrıntılı inceleme:
 [`docs/performance-investigation.md`](docs/performance-investigation.md).
 
-Çalışma zamanının üç garantisi var:
+Çalışma zamanının üç garantisi var. Hepsi **süreç içi** garantilerdir — kapsamı
+aşağıda açıkça yazılı:
 
 | Garanti | Nasıl |
 |---|---|
 | Süreç başına en fazla **bir** model yüklemesi | çift kontrollü kilit (`ensure_loaded()`) |
-| Aynı anda **tek** üretim | `generation_slot()`; bekleyen istek sıra süresini raporlar |
+| Aynı anda **tek** üretim (o süreçte) | `generation_slot()`; bekleyen istek sıra süresini raporlar |
 | Durum sorgusu model **yüklemez** | `get_status()` yalnızca okur — `/api/meta` ve `/api/runtime` hızlı kalır |
+
+**Garantinin kapsamı.** Varsayılan tarayıcı ve API-CLI yolu tek sunucu süreci ve
+tek model kopyası kullanır. Bunun dışında ek model süreçleri **hâlâ oluşabilir**:
+
+- `python cli_app.py --direct` kendi kopyasını yükler (betik bunu uyarıyla söyler),
+- `scripts/ingest_data.py` ve `scripts/eval_models.py` ayrı süreçlerde model açar,
+- `uvicorn server:app --workers 2` gibi elle çok işçili bir başlatma her işçide
+  ayrı kopya yaratır.
+
+Yani "ikinci kopya mimari olarak imkânsız" değil; **varsayılan yolda oluşmuyor**
+ve oluştuğunda `scripts/doctor.py` bunu süreç listesinde gösteriyor.
 
 ## Kullanılan teknolojiler
 
@@ -63,7 +75,7 @@ eskiden `rag_core` içinde kilitsiz bir modül değişkeninde tutuluyordu ve bu 
 | Vektör deposu | SQLite (embedding'ler JSON string olarak) |
 | Benzerlik hesabı | NumPy (normalize edilmiş vektörlerde iç çarpım) |
 | Retrieval | Hibrit: kosinüs + IDF ağırlıklı sözcüksel kapsama |
-| Test | pytest (172 test, model gerektirenler işaretli) |
+| Test | pytest (221 test; 197'si model gerektirmiyor, model/db gerektirenler işaretli) |
 | Web sunucusu | FastAPI + Uvicorn |
 | Web arayüzü | Bağımlılıksız HTML/CSS/JS (framework yok) |
 | Cevap akışı | Server-Sent Events |
@@ -149,8 +161,13 @@ sırasında değil.
 **Neden tek işçi.** `--workers 2` iki ayrı Python süreci demektir ve **her işçi
 kendi model kopyasını yükler**. Ölçüldü: tek kopya 4.3 GB RSS tutuyor; iki kopyayla
 15.7 GB RAM'de boş bellek 0.5 GB'a iniyor ve iki üretim aynı çekirdekler için
-yarışıyor. `scripts/run_app.py` çok işçiyi imkânsız kılar; `uvicorn`'u doğrudan
-çağırırsan `--workers` verme.
+yarışıyor.
+
+`scripts/run_app.py` Uvicorn'a açıkça `workers=1` geçer, yani **bu başlatıcı**
+üzerinden çok işçi mümkün değildir — dışarıdan `WEB_CONCURRENCY` ayarlanmış olsa
+bile (testle sabit: `tests/test_launcher.py`). Ama bu bir uygulama geneli kilidi
+değil: `uvicorn server:app --workers 2` doğrudan çağrılırsa çok işçi yine
+başlar. O durumda `scripts/doctor.py` model tutan süreçleri sayıp uyarır.
 
 #### Terminal: iki mod
 
@@ -277,14 +294,28 @@ curl http://127.0.0.1:8000/api/runtime
   "model_load_count": 1,
   "generation_busy": false,
   "queued_requests": 0,
+  "error_code": null,
+  "error": null,
   "process_id": 21988,
   "preload_enabled": true
 }
 ```
 
 `model_state` dört değer alır: `not_loaded`, `loading`, `ready`, `error`. Yükleme
-başarısız olursa durum `error` olur ve sebep `error` alanında görünür; arayüz bunu
-gösterir, ham stack trace tarayıcıya düşmez. `POST /api/warmup` ısınmayı elle
+başarısız olursa durum `error` olur ve yanıt **sabit** bir kod/mesaj taşır:
+
+```json
+{
+  "model_state": "error",
+  "error_code": "MODEL_LOAD_FAILED",
+  "error": "Model yüklenemedi. Ayrıntılar için sunucu loglarını ya da `python scripts/doctor.py` çıktısını kontrol edin."
+}
+```
+
+Ham SDK hata metni **bilinçli olarak dışarı verilmiyor**: Foundry hataları
+kurulum dizinini, kullanıcı adını ve `site-packages` yolunu içerebiliyor.
+Gerçek istisna yalnızca sunucu log'una yazılır (ve `runtime.get_internal_error()`
+ile yerel araçlara açıktır). `POST /api/warmup` ısınmayı elle
 başlatır. Isınma sürerken gelen bir soru **ikinci bir yükleme başlatmaz**, aynı
 kilitte bekler.
 
@@ -296,10 +327,12 @@ süreleri yayınlar:
 ```json
 {
   "type": "metrics", "request_id": "a1b2c3d4e5f6", "process_id": 21988,
+  "triggered_model_load": false, "waited_for_model_load": false,
   "model_was_loaded_for_request": false, "model_load_ms": 0,
   "retrieval_ms": 823, "queue_wait_ms": 0,
   "first_token_ms": 23141, "request_to_first_token_ms": 23966,
-  "generation_ms": 29148, "total_ms": 29973
+  "generation_ms": 29148, "total_ms": 29973,
+  "generated": true, "generation_failed": false
 }
 ```
 
@@ -310,11 +343,37 @@ süreleri yayınlar:
 | `first_token_ms` | **üretim kilidi alındıktan** sonra ilk token'a kadar — modelin saf hızı |
 | `request_to_first_token_ms` | isteğin başından ilk token'a kadar — kullanıcının gerçekten beklediği süre (sıra + retrieval dahil) |
 
+Model yükleme alanları da ayrı, çünkü "yüklemeyi bu istek başlattı" ile "bu istek
+bir yüklemeyi bekledi" farklı şeyler:
+
+| Alan | Anlamı |
+|---|---|
+| `triggered_model_load` | yüklemeyi **fiilen bu istek çalıştırdı** mı — yükleme başına yalnızca **bir** istek |
+| `waited_for_model_load` | istek bir yüklemenin bitmesini **bekledi** mi (arka plan ısınması sürerken gelen istek bekler ama başlatmaz) |
+| `model_load_ms` | bu isteğin yükleme için beklediği süre; beklemediyse `0` |
+| `model_was_loaded_for_request` | **geriye dönük uyumluluk için korundu**; `waited_for_model_load` ile aynı değeri taşır |
+
+Sahiplik **tahmin edilmiyor**: `FoundryRuntime` yükleme kilidini alıp yüklemeyi
+çalıştıran çağıranı isteğe ait bir kayda (`LoadAttribution`) işaretliyor.
+Önceki sürüm bunu zaman damgasından çıkarıyordu ("yükleme penceresi isteğin
+başlangıcından sonra mı başladı") ve aynı anda gelen iki soğuk istekte
+**ikisi de** `triggered_model_load: true` raporluyordu — ikisi de yükleme
+başlamadan önce başladığı için. Artık ikisinden yalnızca biri sahiplenir,
+diğeri yalnızca `waited_for_model_load` bildirir.
+
+Modele hiç dokunmayan istekler (ör. içerik kapısında reddedilen "cevap ver")
+soğuk sunucuda bile bu alanların hepsini `false`/`0` raporlar: yükleme yoluna
+hiç girmedikleri için kayıtları boş kalır.
+
+Üretim başarısız olursa (`generation_failed: true`) `generated` **`false`** kalır,
+`done` olayı yayınlanmaz ve istemci o cevaba kaynak iliştirmez.
+
 Süreler `time.perf_counter()` ile ölçülür. Reddedilen sorularda ve iptal edilen
 isteklerde de metrik üretilir (iptalde SSE gönderilemediği için log'a yazılır).
 Arayüz bunları cevabın altında gösterir ve yanına istemci tarafı çizim süresini
 ekler — böylece "yavaşlık arayüzden mi geliyor" sorusu tahminle değil ölçümle
-cevaplanır (ölçüldü: taşıma + çizim yükü toplam sürenin **%0.05**'i).
+cevaplanır (ölçüldü: taşıma yükü istek başına 3.3-31.6 ms, medyan 7.2 ms — toplam
+sürenin binde birinden azı).
 
 ### Tanılama ve ölçüm araçları
 
@@ -687,23 +746,42 @@ qwen3-embedding-0.6b varyantı    CPU / CPUExecutionProvider
 ```
 
 Katalogda bu modeller için başka cihaz varyantı yok; bir execution provider
-kaydedilse bile kullanılabilecek bir model varyantı bulunmuyor. `foundry-local-sdk`
-yerine `foundry-local-sdk-winml` paketine geçmek bu tabloyu değiştirmez (ve iki paket
-birlikte kurulmamalı), bu yüzden bağımlılık **değiştirilmedi**. GPU/NPU hızlandırma
-iddiasında bulunmuyoruz.
+kaydedilse bile kullanılabilecek bir model varyantı bulunmuyor. Bu ortamda aktif
+sağlayıcı **`CPUExecutionProvider`**'dır.
+
+`foundry-local-sdk` yerine `foundry-local-sdk-winml` paketinin ne yapacağı
+**ölçülmedi**: iki paket birlikte kurulmamalı, temiz ve ayrı bir ortamda deneme
+yapılmadı. Dolayısıyla "WinML kesinlikle bir fark yaratmaz" demiyoruz — bilinen
+şey yalnızca şu: mevcut kurulumda katalog CPU dışı varyant sunmuyor. Bağımlılık
+bu PR'da **değiştirilmedi**; GPU/NPU hızlandırma iddiasında da bulunmuyoruz.
 
 **Soğuk ve ısınmış istek farklı şeylerdir.** Ölçülen değerler
 ([`docs/benchmarks/`](docs/benchmarks/), `qwen3-4b`, `TOP_K=2`):
 
-| Aşama | Soğuk (ısınma kapalı, ilk soru) | Isınmış |
-|---|---|---|
-| Model yükleme | 9.7-16.8 sn (süreçte **bir kez**) | 0 sn |
-| Embedding + vektör arama | ~1 sn | 0.8-1.0 sn |
-| **İlk token** (kilitten sonra) | 17.5 sn | **14-26 sn** |
-| **İstek → ilk token** (kullanıcının beklediği) | 28.0 sn | 15-27 sn |
-| Tam cevap | **35.0 sn** | **25-34 sn** |
-| İçeriksiz sorgular | **0.002 sn** (embedding bile yok) | 0.002 sn |
-| Eşiğin altındaki sorular | ~1.1 sn (LLM atlanır) | ~1.1 sn |
+Isınmış satırlar iki koşumdaki **sekiz** ısınmış isteğin tamamından (`warm-1`,
+`warm-2`, `repeat`, `follow-up` × 2 koşum) hesaplandı — en iyi tek sonuç değil:
+
+| Aşama | Soğuk (ısınma kapalı, ilk soru) | Isınmış (medyan) | Isınmış (aralık) |
+|---|---|---|---|
+| Model yükleme | 9.7-16.8 sn (süreçte **bir kez**) | 0 sn | 0 sn |
+| Embedding + vektör arama | ~1 sn | 1.1 sn | 0.8-1.3 sn |
+| **İlk token** (kilitten sonra) | 17.5 sn | **28.2 sn** | 14.4-37.1 sn |
+| **İstek → ilk token** (kullanıcının beklediği) | 28.0 sn | 29.1 sn | 15.2-38.3 sn |
+| Tam cevap | 35.0 sn | **37.5 sn** | **25.6-52.2 sn** |
+| İçeriksiz sorgular | **0.002 sn** (embedding bile yok) | 0.002 sn | 0.002 sn |
+| Eşiğin altındaki sorular | ~1.1 sn (LLM atlanır) | ~1.1 sn | 1.1-1.2 sn |
+
+**Bu bir "30 saniye" garantisi değildir.** Aynı soru aynı makinede 25.6 ile 52.2
+saniye arasında değişti; fark arka plan yükünden, termal davranıştan ve (ölçüldü)
+tarayıcının CPU için yarışmasından geliyor. Bu çalışmanın ölçülebilir kazancı
+süre hedefi değil, şunlar:
+
+- **kararlı tek çalışma zamanı sahipliği** — varsayılan yolda tek süreç, tek
+  model kopyası, süreç başına `model_load_count = 1`,
+- **taşıma yükünün ölçülmüş olması** — HTTP + SSE + çizim yükü istek başına
+  3.3-31.6 ms (medyan 7.2 ms), yani toplam sürenin binde birinden azı; "yavaşlık
+  arayüzden geliyor" hipotezi bu sayıyla çürüdü,
+- **sürenin nereye gittiğinin her istekte görünür olması.**
 
 Ön yükleme açıkken (varsayılan) soğuk sütunu kullanıcıyı hiç etkilemez: ısınma sunucu
 açılışında, kullanıcı sayfayı okurken tamamlanır.
@@ -772,8 +850,34 @@ testlerini çalıştırabilir.
 | `tests/test_text.py` | İçerik kelimesi tespiti, zamir tespiti, sorgu genişletme, `RepetitionGuard`, akış toplama | Hayır |
 | `tests/test_runtime.py` | Eşzamanlı ilk istekte tek yükleme, hata/yeniden deneme durumları, üretim kapısı, sıra süresi, kilit bırakma | Hayır (sahte yükleyici) |
 | `tests/test_cli.py` | SSE çözümleme (bayt bayt bölünmüş akış dahil), istek gövdesi, red/hata yolları, CLI'ın SDK import etmediği | Hayır (sahte istemci) |
-| `tests/test_api.py` | HTTP sözleşmesi, SSE aşama sırası, `request_id`, metrik alanları, çevrimdışı varlık denetimi, dosya adı temizleme | Hayır (sahte çalışma zamanı) |
+| `tests/test_api.py` | HTTP sözleşmesi, SSE aşama sırası, `request_id`, metrik alanları, üretim hatası akışı, hata metninin yol sızdırmaması, çevrimdışı varlık denetimi, dosya adı temizleme | Hayır (sahte çalışma zamanı) |
+| `tests/test_generation.py` | Üretim hatasının tipli yükselmesi (gerçek `stream_completion()` yolundan; yalnızca SDK istemcisi sahte), hatanın metne çevrilmemesi | Hayır (sahte SDK istemcisi) |
+| `tests/test_launcher.py` | `scripts/run_app.py` her zaman `workers=1` ve `reload=False` geçer; `WEB_CONCURRENCY` bunu değiştiremez | Hayır |
+| `tests/test_web.py` | Arayüzün gönderdiği sohbet geçmişi: başarısız mesajlar elenir, başarılı ve reddedilen turlar korunur (`buildHistory` Node ile koşturulur) | Hayır (Node yoksa atlanır) |
 | `tests/test_retrieval.py` | Kapı kararları (17 sorguluk fonksiyonel tablo), takip soruları, filtreler, sözcüksel skor | Evet (kapı testleri) |
+
+### Sürekli entegrasyon (CI)
+
+`.github/workflows/ci.yml`, pull request'lerde ve `main`'e push'ta iki adım koşar:
+
+```bash
+python -m compileall .
+pytest -m "not model"
+```
+
+**CI'nin ne doğrulamadığı, doğruladığı kadar önemli:**
+
+| Küme | CI | Yerel |
+|---|---|---|
+| Model gerektirmeyen testler (188) | ✅ koşar | ✅ |
+| `@pytest.mark.db` testleri (9) | ⏭️ atlanır — `knowledge_base.db` depoda yok (`.gitignore`) | ✅ veritabanı üretilmişse |
+| `@pytest.mark.model` testleri (24) | ❌ hiç koşmaz — ~3.3 GB model indirmek gerekirdi | ✅ modeller kuruluysa |
+
+Yani yeşil bir CI rozeti **"modeller de test edildi" anlamına gelmez**: retrieval
+kalitesi, cevap üretimi ve gecikme ölçümleri yalnızca yerelde, `pytest` (işaretsiz)
+ile doğrulanır. CI Windows üzerinde koşar, çünkü `foundry-local-sdk` Windows'ta
+ikili bir çekirdek paketi çekiyor ve `src/` bu paketi import ediyor; kurulum
+yalnızca SDK'yı indirir, **model indirmez**.
 
 `tests/test_retrieval.py` içindeki tablo proje planının Faz 3 milestone'unu karşılıyor:
 cevaplanabilir sorular, cevaplanamaz sorular ve uç durumlar (boş sorgu, konu belirtmeyen
@@ -807,18 +911,24 @@ regresyonu yakalamak için değil:
   sözcük listesine dayanıyor. Listede olmayan bir dolgu kelimesi ("hadi bakalım") sorguyu
   içerikli gösterebilir; alan terimiyle çakışan bir kelime ise tersini yapabilir
   (`açıkla` / `açıklar` ayrımı bu yüzden testle korunuyor).
-- **Üretim gerçekten iptal edilemiyor**: Foundry Local SDK'sının akış API'si
-  (`complete_streaming_chat()`) yerel çağrıya bir iptal olayı geçirmiyor. Tarayıcıdaki
-  "durdur" düğmesi akışı *tüketmeyi* bırakır ve arayüz anında serbest kalır; yerel
-  üretim arka planda tamamlanabilir. Üretim kilidi jeneratör kapanınca bırakıldığı için
-  sonraki istek bloke olmaz, ama kısa süre meşgul bir CPU'yla karşılaşabilir. Bu bir
-  "sert iptal" değildir ve öyle olduğunu iddia etmiyoruz.
+- **Üretim gerçekten iptal edilemiyor**: normal biten istekler üretim kapısı sayesinde
+  **sıralanır** (aynı anda tek üretim). Ama istemci tarafındaki "durdur" bunu
+  kapsamaz: Foundry Local SDK'sının akış API'si (`complete_streaming_chat()`) yerel
+  çağrıya bir iptal olayı geçirmiyor. Düğmeye basıldığında akışı *tüketmeyi* bırakırız
+  ve arayüz anında serbest kalır; **yerel üretimin durduğunun garantisi yoktur**,
+  arka planda tamamlanabilir. Üretim kilidi jeneratör kapanınca bırakıldığı için
+  sonraki istek bloke olmaz, ama devam eden çağrı sürerse geçici olarak CPU rekabetine
+  girip yavaşlayabilir. Bu bir "sert iptal" değildir ve öyle olduğunu iddia etmiyoruz.
 - **Üretim sırası sınırsız**: aynı anda çok istek gelirse hepsi sıraya girer; üst sınır
   ya da zaman aşımı yok. Tek kullanıcılık yerel bir uygulama için bilinçli olarak
   kabul edildi — `queued_requests` ile görünür durumda.
 - **Tek işçi zorunlu**: `uvicorn --workers 2` her işçide ayrı model kopyası demektir.
-  `scripts/run_app.py` bunu imkânsız kılar; `uvicorn` doğrudan çağrılırsa
-  `scripts/doctor.py` uyarır.
+  `scripts/run_app.py` Uvicorn'a açıkça `workers=1` geçtiği için **bu başlatıcıdan**
+  çok işçi çıkmaz (dışarıdan `WEB_CONCURRENCY` ayarlansa bile). `uvicorn` doğrudan
+  çağrılırsa çok işçi yine mümkündür; `scripts/doctor.py` bunu görürse uyarır.
+- **Ek model kopyaları hâlâ oluşabilir**: `cli_app.py --direct`, `scripts/ingest_data.py`
+  ve `scripts/eval_models.py` kendi süreçlerinde model açar. Tek kopya garantisi
+  **varsayılan tarayıcı/CLI yolu** için geçerlidir, uygulama geneli için değil.
 - **Yanıt süresi yüksek**: seçilen `qwen3-4b` ile ilk token ~22 sn, tam cevap ~32 sn.
   Dört model ölçüldü (bkz. "Model seçimi") ve kalite ekseninde kullanılabilir olan tek
   model buydu; hız ile kalite arasında ara nokta çıkmadı. Bu donanımda (CPU-only)

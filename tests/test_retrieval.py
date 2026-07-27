@@ -165,3 +165,41 @@ def test_sozcuksel_skor_sinirli_araliktadir():
     skorlar = lexical_scores("Apache Windows Lazarus phishing zafiyet")
     assert 0.0 <= float(skorlar.min())
     assert float(skorlar.max()) <= 1.0
+
+
+# ── `used_embedding` sözleşmesi ──────────────────────────────────
+# Sunucu model yükleme metriklerini bu alana göre dolduruyor: alan yanlışsa
+# "bu istek model yükledi" raporu da yanlış olur. Buradaki üç yol embedding
+# **hesaplamadan** sonuçlandığı için model gerektirmiyor; dolayısıyla CI'de de
+# koşuyorlar. Bu bölüm gerçek bir hatadan doğdu: alan yalnızca normal retrieval
+# dalında atanmıştı ve bağlamlı takip sorusu yolu `UnboundLocalError` veriyordu.
+
+def test_bos_sorgu_embedding_kullanmaz():
+    sonuc = prepare_query("")
+
+    assert sonuc["ready"] is False
+    assert sonuc["used_embedding"] is False
+
+
+def test_iceriksiz_sorgu_baglamsiz_embedding_kullanmaz():
+    """"cevap ver" içerik kapısında durur: embedding hiç hesaplanmaz."""
+    sonuc = prepare_query("cevap ver")
+
+    assert sonuc["ready"] is False
+    assert sonuc["used_embedding"] is False
+
+
+def test_baglamli_takip_sorusu_embedding_kullanmadan_cevaplanir():
+    """"açıkla" + önceki kayıtlar → yeni arama yok, model istemcisi yok.
+
+    Regresyon: bu yol `used_embedding` atanmadan `return`'e ulaşıyordu.
+    """
+    onceki = [(0.51, "nvd", "CVE-1", "CRITICAL", "Apache HTTP Server zafiyeti")]
+
+    sonuc = prepare_query("açıkla", previous_chunks=onceki)
+
+    assert sonuc["ready"] is True, "bağlamlı takip sorusu reddedilmemeli"
+    assert sonuc["used_embedding"] is False, (
+        "önceki kayıtlara dönen sorgu embedding hesaplamıyor"
+    )
+    assert sonuc["sources"], "önceki turun kaynakları taşınmalı"

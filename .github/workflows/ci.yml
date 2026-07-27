@@ -1,0 +1,65 @@
+# Hızlı, model **gerektirmeyen** doğrulama.
+#
+# Bu iş akışının kapsamı bilinçli olarak dar. Ne yaptığı kadar ne yapmadığı da
+# önemli, çünkü yeşil bir rozet "her şey test edildi" diye okunuyor:
+#
+#   Koşan       : sözdizimi denetimi + `model` işareti olmayan testler (188 test)
+#   Atlanan     : `@pytest.mark.db` testleri — `knowledge_base.db` depoya
+#                 konmuyor (`.gitignore`: `*.db`), üretilmesi NVD'den veri
+#                 çekmeyi gerektirir
+#   Koşmayan    : `@pytest.mark.model` testleri — gerçek Foundry Local modelleri
+#                 (~3.3 GB) indirip yüklerdi
+#
+# Yani CI **modelle ilgili hiçbir şeyi doğrulamıyor**: retrieval kalitesi, cevap
+# üretimi ve gecikme ölçümleri yalnızca yerelde, modeller kuruluyken sınanır:
+#
+#     pytest                    # model + db testleri dahil (yerel)
+#     pytest -m "not model"     # CI'nin koştuğu küme
+#
+# Neden `windows-latest`: `foundry-local-sdk`, Windows'ta ikili bir çekirdek
+# paketi (`foundry-local-core`, `py3-none-win_amd64`) çekiyor ve `src/` bu
+# paketi import ediyor. Linux'ta aynı bağımlılık CUDA'lı onnxruntime tekerleri
+# indiriyor — bu iş akışının ihtiyacı olmayan yüzlerce megabayt. Proje zaten
+# Windows üzerinde Foundry Local ile çalışıyor; CI de aynı platformda kalıyor.
+# Kurulum yalnızca SDK paketini indirir, **model indirmez**.
+
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  fast-tests:
+    name: compileall + pytest -m "not model"
+    runs-on: windows-latest
+    timeout-minutes: 20
+
+    env:
+      # Sunucu modülü import edilse bile arka plan ısınması başlamasın.
+      # (`tests/conftest.py` de aynısını yapıyor; burada açıkça yazılması
+      # betikler doğrudan çalıştırılırsa da korur.)
+      PRELOAD_MODELS: "false"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          # Projenin geliştirildiği ve ölçümlerin alındığı sürüm. SDK
+          # `>=3.11` istiyor; burada gerçekten kullanılan sürüm sınanıyor.
+          python-version: "3.14"
+          cache: pip
+
+      - name: Bağımlılıkları kur
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Sözdizimi denetimi
+        # Çalıştırılmayan betikler de (scripts/, app.py) derlenebilir olmalı.
+        run: python -m compileall .
+
+      - name: Testler (model gerektirmeyenler)
+        run: pytest -m "not model" -q
