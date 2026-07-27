@@ -205,15 +205,18 @@ optimizasyon yok; sorun CPU üzerinde 4B parametreli modelin decode hızı.
 - **Geri dön:** `.env` içinde `MODEL_NAME=qwen2.5-1.5b` + `TOP_K=3`. Kod
   değişikliği gerekmez; `/no_think` mantığı model ailesine göre otomatik.
 
-### S3 — Veritabanında yalnızca `CRITICAL` severity var
+### ~~S3 — Veritabanında yalnızca `CRITICAL` severity var~~ ✅ çözüldü (2026-07-27)
 
-Severity filtresi tek seçenekle işlevsiz. README'nin kurulum adımı zaten en az
-iki seviye çekmeyi öneriyor:
+Severity filtresi tek seçenekle işlevsizdi. `scripts/fetch_nvd.py` artık
+varsayılan olarak üç seviyeyi birden çekiyor (300 CRITICAL / 500 HIGH /
+300 MEDIUM), dolayısıyla filtre kendiliğinden anlamlı:
 
 ```bash
-python scripts/fetch_nvd.py --severity CRITICAL HIGH --per-severity 50
-python scripts/ingest_data.py
+python scripts/build_knowledge_base.py --fetch-all --reset
 ```
+
+Not: eski `--per-severity` bayrağı kaldırıldı; yerine severity başına hedef
+alan `--target CRITICAL=300` biçimi geldi.
 
 ### S4 — `app.py` (Streamlit) bakımsız
 
@@ -250,8 +253,11 @@ Deney artıkları (4.0 GB) silinebilir; gerekirse
 
 1. ~~**S1'i çöz**~~ — ✅ yapıldı (2026-07-27). İlk soru artık ısınma sayesinde
    yükleme maliyeti ödemiyor; ölçümler `docs/benchmarks/` altında.
-2. **S3'ü çöz** — tek komut, severity filtresi anlamlı hale gelir. `doctor.py`
-   artık bunu her koşumda uyarı olarak hatırlatıyor.
+2. ~~**S3'ü çöz**~~ — ✅ yapıldı (2026-07-27). Bilgi tabanı NVD'nin yanına CISA
+   KEV, MITRE ATT&CK ve kamuya açık CTI raporlarını da aldı; kurulum tek komuta
+   indi (`scripts/build_knowledge_base.py`) ve ingest artımlı/idempotent hale
+   geldi. Kalan sınır: NVD taraması 24 aylık pencereyi en yeniden tarayıp hedefe
+   ulaşınca durduğu için kayıtlar pencerenin güncel dilimine yığılıyor.
 3. `qwen3.5-2b-text`'i ölç (S2) — hız/kalite arasında ara nokta var mı?
    Artık `scripts/benchmark_latency.py` ile uçtan uca karşılaştırılabilir.
 4. Sunum hazırlığı.
