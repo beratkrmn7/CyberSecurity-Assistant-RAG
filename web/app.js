@@ -635,8 +635,13 @@ async function uploadPdf(file) {
     if (!res.ok) throw new Error(data.detail || `Sunucu ${res.status} döndürdü`);
 
     box.className = "upload-state";
-    box.textContent = `${data.name} eklendi — ${data.added} chunk.`;
-    toast(`${data.name} bilgi tabanına eklendi (${data.added} chunk).`);
+    // Aynı belge tekrar yüklendiğinde 0 chunk eklenir. Bunu "eklendi — 0 chunk"
+    // diye göstermek yüklemenin başarısız olduğu izlenimi verirdi.
+    const message = data.duplicate
+      ? `${data.name} zaten bilgi tabanında — yeni chunk eklenmedi.`
+      : `${data.name} eklendi — ${data.added} chunk.`;
+    box.textContent = message;
+    toast(message);
     await loadMeta();
   } catch (err) {
     box.className = "upload-state bad";

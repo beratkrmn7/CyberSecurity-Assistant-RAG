@@ -276,7 +276,12 @@ def score(payload: dict):
 
 @app.post("/api/upload")
 def upload(file: UploadFile = File(...)):
-    """PDF yükler, parçalar, vektörleyip veritabanına ekler."""
+    """PDF yükler, parçalar, vektörleyip veritabanına ekler.
+
+    Aynı belge (aynı SHA-256) ikinci kez yüklenirse chunk'lar tekrarlanmaz;
+    yanıt bunu `duplicate` alanıyla açıkça bildirir. Sessizce "0 chunk eklendi"
+    demek kullanıcıya yüklemenin başarısız olduğunu düşündürürdü.
+    """
     name = _safe_pdf_name(file.filename or "")
     os.makedirs(REPORTS_DIR, exist_ok=True)
     save_path = os.path.join(REPORTS_DIR, name)
@@ -285,11 +290,22 @@ def upload(file: UploadFile = File(...)):
         f.write(file.file.read())
 
     try:
-        added = ingest_single_pdf(save_path)
+        result = ingest_single_pdf(save_path)
     except ModelNotReadyError as e:
         raise HTTPException(503, str(e)) from e
 
-    return {"name": name, "added": added, "chunks": _chunk_count()}
+    duplicate = result["duplicate_document"] or (
+        result["added"] == 0 and result["duplicates"] > 0
+    )
+    return {
+        "name": name,
+        "added": result["added"],
+        "duplicates": result["duplicates"],
+        "total": result["total"],
+        "duplicate": duplicate,
+        "sha256": result["sha256"],
+        "chunks": _chunk_count(),
+    }
 
 
 def _finalize_metrics(metrics: dict, t0: float, attribution: LoadAttribution) -> dict:

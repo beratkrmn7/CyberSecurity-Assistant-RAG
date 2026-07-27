@@ -22,6 +22,7 @@ from typing import Callable, Iterator, Optional
 import numpy as np
 from dotenv import load_dotenv
 
+from src import knowledge_base as kb
 from src.chunking import chunk_pdf
 
 # `ModelNotReadyError` bilinçli olarak yeniden dışa aktarılıyor: `server.py` ve
@@ -358,28 +359,74 @@ def get_top_chunks(query, top_k=TOP_K, severities=None, sources=None, min_score=
 def ingest_single_pdf(pdf_path):
     """Tek bir PDF'i parçalayıp vektörleyerek veritabanına ekler.
 
-    Eklenen chunk sayısını döndürür.
-    """
-    embed_client = runtime.get_embedding_client()
-    chunks = chunk_pdf(pdf_path)
-    pdf_file = os.path.basename(pdf_path)
+    `{"added", "duplicates", "total", "duplicate_document", "sha256"}` döndürür.
 
-    conn = sqlite3.connect(DB_PATH)
+    Tekilleştirme **içerik özetiyle** yapılıyor, dosya adıyla değil. Aynı rapor
+    farklı bir adla ikinci kez yüklendiğinde chunk'lar tekrarlanmıyor; eskiden
+    her yükleme koşulsuz `INSERT` yapıyordu ve aynı belge iki kez yüklenince
+    arama sonuçları kendi kopyalarıyla doluyordu.
+
+    Belge daha önce görülmüşse PDF hiç ayrıştırılmıyor: ne parçalama ne de
+    embedding maliyeti ödeniyor.
+    """
+    pdf_file = os.path.basename(pdf_path)
+    digest = kb.file_sha256(pdf_path)
+
+    conn = kb.connect(DB_PATH)
     try:
-        for i, chunk in enumerate(chunks):
-            embedding = embed_client.generate_embedding(chunk).data[0].embedding
-            conn.execute(
-                "INSERT INTO chunks (source, source_id, severity, chunk_text, embedding) "
-                "VALUES (?,?,?,?,?)",
-                (pdf_file, f"chunk_{i}", None, chunk, json.dumps(embedding)),
-            )
+        kb.init_db(conn, reports_dir=os.path.dirname(pdf_path) or None)
+
+        if kb.document_row(conn, digest):
+            return {
+                "added": 0,
+                "duplicates": 0,
+                "total": 0,
+                "duplicate_document": True,
+                "sha256": digest,
+            }
+
+        # Embedding istemcisi belge kontrolünden *sonra* isteniyor: tekrar
+        # yüklenen bir PDF, modeller henüz yüklenmemişse bile hızlıca yanıtlansın.
+        embed_client = runtime.get_embedding_client()
+
+        entries = [
+            (kb.pdf_chunk_uid(digest, text), f"chunk_{index}", text)
+            for index, text in enumerate(chunk_pdf(pdf_path))
+        ]
+        known = kb.existing_uids(conn, [uid for uid, _, _ in entries])
+
+        added = duplicates = 0
+        for uid, source_id, text in entries:
+            if uid in known:
+                duplicates += 1
+                continue
+            embedding = embed_client.generate_embedding(text).data[0].embedding
+            if kb.insert_chunk(
+                conn, pdf_file, source_id, None, text, embedding, uid,
+                source_type=kb.SOURCE_TYPE_REPORT,
+                metadata={"document": pdf_file, "sha256": digest},
+                doc_sha256=digest,
+            ):
+                added += 1
+            else:
+                duplicates += 1
+
+        kb.register_document(conn, digest, pdf_file, kb.SOURCE_TYPE_REPORT, added)
         conn.commit()
     finally:
         conn.close()
 
     # Yeni vektörlerin aramaya dahil olması için önbelleği düşür
-    invalidate_embeddings_cache()
-    return len(chunks)
+    if added:
+        invalidate_embeddings_cache()
+
+    return {
+        "added": added,
+        "duplicates": duplicates,
+        "total": len(entries),
+        "duplicate_document": False,
+        "sha256": digest,
+    }
 
 
 # ── Generation ───────────────────────────────────────────────────

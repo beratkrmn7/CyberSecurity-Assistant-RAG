@@ -15,9 +15,22 @@ pip-delete-this-directory.txt
 .env
 
 # Üretilen veri (scripts/ ile yeniden oluşturulur)
+# `*.db` yedekleri de kapsıyor: knowledge_base.backup-<zaman>.db
 *.db
+*.db-wal
+*.db-shm
+# --reset sırasında kullanılan geçici veritabanı (başarıda taşınır, hatada silinir)
+*.db.building-*
 data/cve_sample.json
+data/cisa_kev.json
+data/mitre_attack.json
 data/reports/*.pdf
+# İndirme yarıda kalırsa kalan parça dosyası
+data/reports/*.part-*
+
+# manifest.json bilinçli olarak depoda: indirilen raporların hangi adresten,
+# ne zaman ve hangi SHA-256 ile geldiğini kaydeden tek kanıt o.
+!data/reports/manifest.json
 
 # Model karşılaştırma deneyinin ara dosyaları
 .eval-tmp/
