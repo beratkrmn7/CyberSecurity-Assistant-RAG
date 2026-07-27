@@ -248,12 +248,15 @@ def report_database(db_path: str) -> None:
     row("Severity değerleri", ", ".join(sorted(severities)) or "-")
 
     if chunks == 0:
-        warn("Veritabanı boş. Doldur: python scripts/ingest_data.py")
+        warn(
+            "Veritabanı boş. Doldur: python scripts/build_knowledge_base.py "
+            "--fetch-all --reset"
+        )
     if len(severities) < 2:
         warn(
             "Veritabanında tek severity var — severity filtresi işlevsiz kalır. "
-            "Çözüm: python scripts/fetch_nvd.py --severity CRITICAL HIGH "
-            "--per-severity 50"
+            "Çözüm: python scripts/fetch_nvd.py (varsayılan CRITICAL HIGH MEDIUM) "
+            "ve ardından python scripts/ingest_data.py"
         )
 
 
