@@ -219,9 +219,16 @@ def ingest_pdf_file(conn, embedder, path, max_chunks=0, dry_run=False):
         "sha256": digest,
     }
 
-    if kb.document_row(conn, digest):
-        stats["document_seen"] = True
-        log(f"{name}: aynı belge zaten ingest edilmiş (sha256 {digest[:16]}...), atlanıyor.")
+    previous = kb.document_row(conn, digest)
+    if previous:
+        # Atlanan chunk sayısı belge kaydından okunuyor: "0 tekrar" demek
+        # tekilleştirmenin ne kadar iş kurtardığını gizlerdi.
+        skipped = previous[3] or 0
+        stats.update(document_seen=True, duplicates=skipped, total=skipped)
+        log(
+            f"{name}: aynı belge zaten ingest edilmiş "
+            f"(sha256 {digest[:16]}..., {skipped} chunk), atlanıyor."
+        )
         return stats
 
     chunks = chunk_pdf(path)

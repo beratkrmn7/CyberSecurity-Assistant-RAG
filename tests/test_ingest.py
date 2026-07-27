@@ -178,6 +178,9 @@ def test_pdf_ingest_is_idempotent_via_document_hash(conn, embedder, tmp_path):
     assert first["document_seen"] is False
     assert second["document_seen"] is True, "aynı belge ikinci kez ayrıştırılmamalı"
     assert second["inserted"] == 0
+    assert second["duplicates"] == first["inserted"], (
+        "atlanan chunk sayısı raporlanmalı; '0 tekrar' demek tekilleştirmeyi gizler"
+    )
     assert kb.chunk_count(conn) == first["inserted"]
 
 
@@ -256,6 +259,7 @@ def test_repeated_web_upload_creates_no_duplicate_chunks(tmp_path, monkeypatch):
     assert first["duplicate_document"] is False
     assert second["added"] == 0
     assert second["duplicate_document"] is True, "tekrar durumu açıkça bildirilmeli"
+    assert second["duplicates"] == first["added"], "kaç chunk atlandığı bildirilmeli"
 
     connection = kb.connect(db_path)
     try:

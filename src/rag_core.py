@@ -376,11 +376,15 @@ def ingest_single_pdf(pdf_path):
     try:
         kb.init_db(conn, reports_dir=os.path.dirname(pdf_path) or None)
 
-        if kb.document_row(conn, digest):
+        previous = kb.document_row(conn, digest)
+        if previous:
+            # Kaç chunk atlandığı belge kaydından okunuyor; "0 chunk" demek
+            # kullanıcıya yüklemenin boşa gittiğini düşündürürdü.
+            skipped = previous[3] or 0
             return {
                 "added": 0,
-                "duplicates": 0,
-                "total": 0,
+                "duplicates": skipped,
+                "total": skipped,
                 "duplicate_document": True,
                 "sha256": digest,
             }
