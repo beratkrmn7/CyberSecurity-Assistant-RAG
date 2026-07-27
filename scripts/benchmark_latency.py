@@ -104,7 +104,13 @@ def run_case(client: ApiClient, label: str, question: str, session_id: str, hist
         "request_id": metrics.get("request_id"),
         "http_status": http_status,
         "generated": bool(metrics.get("generated")),
+        "generation_failed": bool(metrics.get("generation_failed")),
         "refused": refused,
+        # `triggered` ile `waited` ayrı: arka plan ısınması sürerken gelen bir
+        # istek bekler ama yüklemeyi başlatmaz. Eski alan geriye dönük
+        # uyumluluk için kaydediliyor (anlamı `waited` ile aynı).
+        "triggered_model_load": metrics.get("triggered_model_load"),
+        "waited_for_model_load": metrics.get("waited_for_model_load"),
         "model_was_loaded_for_request": metrics.get("model_was_loaded_for_request"),
         "model_load_ms": metrics.get("model_load_ms"),
         "retrieval_ms": metrics.get("retrieval_ms"),
@@ -178,8 +184,13 @@ def check_structure(rows, runtime_before, runtime_after):
     warm = [r for r in rows if r["label"].startswith(("warm", "repeat", "follow"))]
     check(
         "ısınmış istekler modeli yeniden yüklemedi",
-        all(r.get("model_was_loaded_for_request") is False for r in warm),
+        all(r.get("waited_for_model_load") is False for r in warm),
         f"{len(warm)} ısınmış istek",
+    )
+    check(
+        "hiçbir istek üretim hatası vermedi",
+        not any(r.get("generation_failed") for r in rows),
+        ", ".join(r["label"] for r in rows if r.get("generation_failed")) or "-",
     )
 
     pids = {r["process_id"] for r in rows if r["process_id"]}

@@ -40,6 +40,7 @@ from src.rag_core import (  # noqa: E402
     TEMPERATURE,
     TOP_K,
     TRUNCATION_NOTE,
+    GenerationFailedError,
     get_manager,
     load_chat_client,
     prepare_query,
@@ -110,12 +111,20 @@ def run_worker(alias, prompts_path, out_path):
 
         # model_name geçiliyor: /no_think ve <think> ayıklaması rag_core içinde,
         # üretimdekiyle aynı kod yolunda yapılıyor.
-        for delta in stream_completion(
-            item["messages"], chat_client=client, model_name=alias
-        ):
-            if first_token_at is None:
-                first_token_at = time.time() - started
-            parts.append(delta)
+        # Üretim hatası artık tipli geliyor (eskiden metne çevrilip cevabın
+        # içine yazılıyordu ve bozuk bir model "cevap vermiş" gibi ölçülüyordu).
+        # Karşılaştırma koşumu tek bir modelin hatası yüzünden düşmemeli:
+        # başarısızlık satır olarak kaydedilir.
+        failed = None
+        try:
+            for delta in stream_completion(
+                item["messages"], chat_client=client, model_name=alias
+            ):
+                if first_token_at is None:
+                    first_token_at = time.time() - started
+                parts.append(delta)
+        except GenerationFailedError as e:
+            failed = f"{type(e.original).__name__}"
 
         answer = "".join(parts).strip()
         raw = answer
@@ -134,11 +143,13 @@ def run_worker(alias, prompts_path, out_path):
                 "chars": len(answer),
                 "truncated": truncated,
                 "empty": not answer,
+                "failed": failed,
                 **ngram_stats(answer),
             }
         )
         print(f"  [{alias}] {item['question'][:40]:<42} {elapsed:5.1f}s "
-              f"{len(answer):>5} kr", flush=True)
+              f"{len(answer):>5} kr" + (f"  HATA: {failed}" if failed else ""),
+              flush=True)
 
     Path(out_path).write_text(
         json.dumps(

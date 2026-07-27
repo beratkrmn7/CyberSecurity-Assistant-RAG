@@ -36,12 +36,14 @@ from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
+from src.foundry_runtime import PUBLIC_LOAD_ERROR
 from src.rag_core import (
     DB_PATH,
     EMBED_MODEL,
     MIN_SCORE,
     MODEL_NAME,
     TOP_K,
+    GenerationFailedError,
     ModelNotReadyError,
     get_available_severities,
     get_available_sources,
@@ -290,16 +292,45 @@ def upload(file: UploadFile = File(...)):
     return {"name": name, "added": added, "chunks": _chunk_count()}
 
 
-def _finalize_metrics(metrics: dict, t0: float) -> dict:
+def _finalize_metrics(metrics: dict, t0: float, used_model: bool) -> dict:
     """Yalnızca istek bittiğinde bilinebilen alanları doldurur.
 
-    `model_load_ms` bilinçli olarak **sonda** okunuyor. Yükleme normalde
-    retrieval sırasında (embedding istemcisi alınırken) olur, ama ön yükleme
-    kapalıyken üretim kilidinin içinde de olabilir. Retrieval'den hemen sonra
-    okunsaydı ikinci durumda 0 raporlanırdı.
+    Model yükleme alanları **sonda** hesaplanıyor, çünkü yükleme retrieval
+    sırasında da (embedding istemcisi alınırken) üretim kilidinin içinde de
+    olabiliyor.
+
+    İki ayrı soru, iki ayrı alan:
+
+    * `triggered_model_load` — yüklemeyi *bu istek* mi başlattı? Yükleme
+      penceresinin başlangıcı isteğin başlangıcından sonraysa evet.
+    * `waited_for_model_load` — istek bir yüklemeyi *bekledi* mi? Arka plan
+      ısınması zaten sürerken gelen bir istek beklemiştir ama başlatmamıştır.
+
+    `used_model` yanlışsa ikisi de yanlıştır: modele hiç dokunmamış bir istek
+    (ör. içerik kapısında reddedilen "cevap ver") yükleme maliyeti üstlenmez.
+    Eski kod burada yalnızca "çalışma zamanı hazır mıydı" diye bakıyordu; bu
+    yüzden soğuk sunucuda reddedilen sorular da yükleme yaptığını raporluyordu.
     """
-    if metrics["model_was_loaded_for_request"]:
-        metrics["model_load_ms"] = runtime.get_status()["model_load_duration_ms"] or 0.0
+    triggered = False
+    waited = False
+    load_ms = 0.0
+
+    if used_model:
+        started_at, finished_at = runtime.load_window()
+        if started_at is not None:
+            # Yükleme penceresi bu isteğin ömrüyle kesişiyor mu?
+            still_running = finished_at is None
+            if still_running or finished_at >= t0:
+                waited = True
+                triggered = started_at >= t0
+                load_ms = runtime.get_status()["model_load_duration_ms"] or 0.0
+
+    metrics["triggered_model_load"] = triggered
+    metrics["waited_for_model_load"] = waited
+    metrics["model_load_ms"] = load_ms
+    # Geriye dönük uyumluluk için korunuyor. Anlamı artık kesin: "bu istek bir
+    # model yüklemesini bekledi mi" — "yüklemeyi bu istek başlattı mı" değil.
+    metrics["model_was_loaded_for_request"] = waited
     metrics["total_ms"] = _ms(time.perf_counter() - t0)
     return metrics
 
@@ -313,16 +344,18 @@ def _log_request(metrics: dict, session_id, phase: str) -> None:
     """
     logger.info(
         "request_%s pid=%d thread=%d request_id=%s session_id=%s model_state=%s "
-        "model_loaded_for_request=%s model_load_ms=%s retrieval_ms=%s "
+        "waited_for_model_load=%s triggered_model_load=%s model_load_ms=%s retrieval_ms=%s "
         "queue_wait_ms=%s first_token_ms=%s request_to_first_token_ms=%s "
-        "generation_ms=%s total_ms=%s generated=%s source_count=%d",
+        "generation_ms=%s total_ms=%s generated=%s generation_failed=%s "
+        "source_count=%d",
         phase,
         PROCESS_ID,
         threading.get_ident(),
         metrics["request_id"],
         session_id or "-",
         runtime.state,
-        metrics["model_was_loaded_for_request"],
+        metrics["waited_for_model_load"],
+        metrics["triggered_model_load"],
         metrics["model_load_ms"],
         metrics["retrieval_ms"],
         metrics["queue_wait_ms"],
@@ -331,6 +364,7 @@ def _log_request(metrics: dict, session_id, phase: str) -> None:
         metrics["generation_ms"],
         metrics["total_ms"],
         metrics["generated"],
+        metrics["generation_failed"],
         metrics["source_count"],
     )
 
@@ -346,7 +380,7 @@ def _answer_stream(question, history, severities, sources, session_id):
       done    → tam cevap (istemci geçmişe bunu yazar)
       metrics → sunucuda ölçülmüş süreler; **en sonda**, çünkü `total_ms` ancak
                 burada kesinleşir
-      error   → model hazır değil / beklenmeyen hata
+      error   → model hazır değil / üretim başarısız / beklenmeyen hata
 
     Tüm süreler `time.perf_counter()` ile ölçülür; duvar saati sistem saati
     değişiminden etkilenirdi.
@@ -354,10 +388,18 @@ def _answer_stream(question, history, severities, sources, session_id):
     request_id = uuid.uuid4().hex[:12]
     t0 = time.perf_counter()
 
+    # Bu istek gerçekten bir model istemcisine dokundu mu? Yükleme metriklerinin
+    # doğruluğu buna bağlı: içerik kapısında reddedilen bir sorgu ("cevap ver")
+    # embedding bile hesaplamaz, dolayısıyla soğuk sunucuda bile hiçbir yükleme
+    # maliyeti üstlenmez.
+    used_model = False
+
     metrics = {
         "type": "metrics",
         "request_id": request_id,
         "process_id": PROCESS_ID,
+        "triggered_model_load": False,
+        "waited_for_model_load": False,
         "model_was_loaded_for_request": False,
         "model_load_ms": 0.0,
         "retrieval_ms": 0.0,
@@ -367,6 +409,7 @@ def _answer_stream(question, history, severities, sources, session_id):
         "generation_ms": 0.0,
         "total_ms": 0.0,
         "generated": False,
+        "generation_failed": False,
         "source_count": 0,
     }
     completed = False
@@ -381,12 +424,10 @@ def _answer_stream(question, history, severities, sources, session_id):
             }
         )
 
-        # Model bu isteğin *başında* hazır değilse retrieval sırasında yükleme
-        # beklenecek demektir. Yükleme süresi süreç geneli ölçülür (ısınma iş
-        # parçacığı yüklüyor olabilir), o yüzden alanın anlamı "bu istek bir
-        # yükleme bekledi mi"dir, "yüklemeyi bu istek başlattı mı" değil.
-        waited_for_load = not runtime.is_ready()
-        if waited_for_load:
+        # Yalnızca *o anki durumu* bildiren bir arayüz ipucu. Metrik değil:
+        # sorgunun modele hiç ihtiyaç duymayacağı henüz bilinmiyor, o yüzden
+        # yükleme muhasebesi istek sonunda yapılıyor (bkz. `_finalize_metrics`).
+        if not runtime.is_ready():
             yield _sse({"type": "status", "phase": "loading_models"})
 
         yield _sse({"type": "status", "phase": "retrieving"})
@@ -401,23 +442,36 @@ def _answer_stream(question, history, severities, sources, session_id):
                 previous_chunks=_recall_chunks(session_id),
             )
         except ModelNotReadyError as e:
-            _finalize_metrics(metrics, t0)
+            # Ayrıntı log'a; istemciye sabit metin. SDK hatası yerel yol içerebilir.
+            logger.error(
+                "model_not_ready request_id=%s error=%s", request_id, e, exc_info=True
+            )
+            _finalize_metrics(metrics, t0, used_model)
             _log_request(metrics, session_id, "model_not_ready")
-            yield _sse({"type": "error", "message": str(e), "kind": "model"})
+            yield _sse({"type": "error", "message": PUBLIC_LOAD_ERROR, "kind": "model"})
             yield _sse(metrics)
             completed = True
             return
         except Exception as e:  # noqa: BLE001 - arayüze ham stack trace düşmesin
             logger.exception("retrieval_failed request_id=%s", request_id)
-            _finalize_metrics(metrics, t0)
+            _finalize_metrics(metrics, t0, used_model)
             _log_request(metrics, session_id, "retrieval_failed")
-            yield _sse({"type": "error", "message": f"{type(e).__name__}: {e}"})
+            yield _sse(
+                {
+                    "type": "error",
+                    "kind": "retrieval",
+                    "message": f"Arama sırasında beklenmeyen bir hata oluştu "
+                    f"({type(e).__name__}). Ayrıntı sunucu loglarında.",
+                }
+            )
             yield _sse(metrics)
             completed = True
             return
 
         metrics["retrieval_ms"] = _ms(time.perf_counter() - retrieval_started)
-        metrics["model_was_loaded_for_request"] = waited_for_load
+        # `prepare_query` embedding istemcisini gerçekten kullandıysa bunu
+        # bildiriyor; içerik kapısında reddedilen sorgularda kullanmaz.
+        used_model = used_model or prepared.get("used_embedding", False)
         metrics["source_count"] = len(prepared["sources"])
 
         yield _sse({"type": "sources", "sources": prepared["sources"]})
@@ -435,7 +489,7 @@ def _answer_stream(question, history, severities, sources, session_id):
                     "request_id": request_id,
                 }
             )
-            _finalize_metrics(metrics, t0)
+            _finalize_metrics(metrics, t0, used_model)
             _log_request(metrics, session_id, "refused")
             yield _sse(metrics)
             completed = True
@@ -458,23 +512,57 @@ def _answer_stream(question, history, severities, sources, session_id):
 
             # Normalde model retrieval sırasında zaten yüklendi; burada yükleme
             # yalnızca ısınma kapalıysa ve bu ilk soruysa mümkün.
+            used_model = True
             chat_client = runtime.get_chat_client()
 
-            for delta in stream_completion(
-                prepared["messages"], chat_client=chat_client, model_name=MODEL_NAME
-            ):
-                if first_token_at is None:
-                    first_token_at = time.perf_counter()
-                    # İlk token tanımı: **kilit alındıktan sonra** geçen süre.
-                    # Sıra beklemesi ve retrieval buna dahil değil; onlar ayrı
-                    # alanlarda raporlanır. Uçtan uca bekleme için
-                    # `request_to_first_token_ms` kullanılmalı.
-                    metrics["first_token_ms"] = _ms(first_token_at - slot.acquired_at)
-                    metrics["request_to_first_token_ms"] = _ms(first_token_at - t0)
-                parts.append(delta)
-                yield _sse({"type": "token", "text": delta})
+            try:
+                for delta in stream_completion(
+                    prepared["messages"], chat_client=chat_client, model_name=MODEL_NAME
+                ):
+                    if first_token_at is None:
+                        first_token_at = time.perf_counter()
+                        # İlk token tanımı: **kilit alındıktan sonra** geçen
+                        # süre. Sıra beklemesi ve retrieval buna dahil değil;
+                        # onlar ayrı alanlarda raporlanır. Uçtan uca bekleme
+                        # için `request_to_first_token_ms` kullanılmalı.
+                        metrics["first_token_ms"] = _ms(
+                            first_token_at - slot.acquired_at
+                        )
+                        metrics["request_to_first_token_ms"] = _ms(first_token_at - t0)
+                    parts.append(delta)
+                    yield _sse({"type": "token", "text": delta})
+            except GenerationFailedError as e:
+                # Ayrıntı yalnızca log'a: SDK hata metni yerel dosya yolu
+                # içerebiliyor. `try` bloğu `with` içinde olduğu için kilit
+                # buradan çıkarken de bırakılır.
+                logger.error(
+                    "generation_failed request_id=%s error=%s",
+                    request_id,
+                    e,
+                    exc_info=e.original,
+                )
+                metrics["generation_failed"] = True
 
             metrics["generation_ms"] = _ms(time.perf_counter() - slot.acquired_at)
+
+        if metrics["generation_failed"]:
+            # Başarısız üretim `done` yayınlamaz ve `generated` False kalır;
+            # eskiden hata metne çevrilip token gibi akıtıldığı için başarılı
+            # görünüyordu. Kaynaklar da bu cevaba iliştirilmemeli — ortada o
+            # kaynaklara dayanan bir cevap yok.
+            yield _sse(
+                {
+                    "type": "error",
+                    "kind": "generation",
+                    "message": GenerationFailedError.PUBLIC_MESSAGE,
+                    "request_id": request_id,
+                }
+            )
+            _finalize_metrics(metrics, t0, used_model)
+            _log_request(metrics, session_id, "generation_failed")
+            yield _sse(metrics)
+            completed = True
+            return
 
         metrics["generated"] = True
         yield _sse(
@@ -486,7 +574,7 @@ def _answer_stream(question, history, severities, sources, session_id):
                 "request_id": request_id,
             }
         )
-        _finalize_metrics(metrics, t0)
+        _finalize_metrics(metrics, t0, used_model)
         _log_request(metrics, session_id, "completed")
         yield _sse(metrics)
         completed = True
@@ -494,7 +582,7 @@ def _answer_stream(question, history, severities, sources, session_id):
         # İstemci bağlantıyı keserse buraya GeneratorExit ile gelinir ve artık
         # SSE yayınlanamaz. Ölçüm yine de kaybolmasın diye log'a yazılır.
         if not completed:
-            _finalize_metrics(metrics, t0)
+            _finalize_metrics(metrics, t0, used_model)
             _log_request(metrics, session_id, "cancelled")
 
 

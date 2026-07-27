@@ -376,10 +376,14 @@ async function ask(question) {
           metrics = ev;
         } else if (ev.type === "error") {
           failed = true;
-          text = ev.kind === "model"
+          const notice = ev.kind === "model"
             ? `<b>Modeller hazır değil</b>${escapeHtml(ev.message)}
                <br><br>İndirmek için: <code>python scripts/download_models.py</code>`
             : `<b>Hata</b>${escapeHtml(ev.message)}`;
+          // Üretim ortasında hata gelirse akmış metni atmıyoruz — kullanıcı onu
+          // zaten okudu. Ama cevap "başarılı" sayılmaz: `failed` işaretli olduğu
+          // için kaynaklar iliştirilmez ve sunucu metriğinde generated=false.
+          text = text ? renderMd(text) + notice : notice;
         }
       }
     }

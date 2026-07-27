@@ -229,6 +229,7 @@ def _consume_answer(client: ApiClient, payload: dict) -> dict:
     final_answer = None
     streaming = False
     phase_shown = None
+    failed = False
 
     for event in client.ask(payload):
         kind = event.get("type")
@@ -261,12 +262,20 @@ def _consume_answer(client: ApiClient, payload: dict) -> dict:
             metrics = event
 
         elif kind == "error":
+            failed = True
             print(f"\nHATA: {event.get('message')}", file=sys.stderr)
 
     return {
-        "answer": final_answer if final_answer is not None else "".join(answer_parts),
-        "sources": sources,
+        # Başarısız bir istek cevap sayılmaz: geçmişe yazılmamalı ve kaynak
+        # gösterilmemeli. Kısmi token akmış olabilir ama o bir cevap değil.
+        "answer": (
+            ""
+            if failed
+            else (final_answer if final_answer is not None else "".join(answer_parts))
+        ),
+        "sources": [] if failed else sources,
         "metrics": metrics,
+        "failed": failed,
     }
 
 
@@ -369,7 +378,9 @@ def run_direct_mode() -> int:
 
     from src.rag_core import (
         MIN_SCORE,
+        GenerationFailedError,
         ModelNotReadyError,
+        _describe_error,
         get_top_chunks,
         prepare_query,
         stream_completion,
@@ -432,6 +443,13 @@ def run_direct_mode() -> int:
                 print(f"\n[{' | '.join(parts)}]")
             else:
                 print(prepared["answer"])
+        except GenerationFailedError as e:
+            # Yerel bir terminaldeyiz: ayrıntılı mesaj burada faydalı ve
+            # kullanıcının kendi makinesinde kalıyor. Sunucu aynı hatada
+            # istemciye sabit bir metin gönderir (yol sızdırmamak için).
+            print(f"\n{_describe_error(e.original)}\n", file=sys.stderr)
+            prepared = None
+            continue
         except ModelNotReadyError as e:
             print(f"\nHATA: {e}\n", file=sys.stderr)
             return 1

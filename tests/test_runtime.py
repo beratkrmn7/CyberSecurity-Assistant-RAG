@@ -12,6 +12,7 @@ dakikalara çıkarırdı.
     (28 sn → 48 sn, bkz. `docs/performance-investigation.md`).
 """
 
+import json
 import threading
 import time
 
@@ -19,7 +20,9 @@ import pytest
 
 from src.foundry_runtime import (
     ERROR,
+    MODEL_LOAD_FAILED,
     NOT_LOADED,
+    PUBLIC_LOAD_ERROR,
     READY,
     FoundryRuntime,
     ModelNotReadyError,
@@ -152,8 +155,108 @@ def test_basarisiz_yukleme_durumu_error_yapar():
     assert runtime.state == ERROR
     status = runtime.get_status()
     assert status["models_loaded_in_process"] is False
-    assert "yok" in status["error"]
+    assert status["error_code"] == MODEL_LOAD_FAILED
+    # Durum sözlüğü dışarı (HTTP) veriliyor: ham istisna metni değil, sabit
+    # mesaj taşımalı. Gerçek sebep `get_internal_error()` ile log'a gider.
+    assert status["error"] == PUBLIC_LOAD_ERROR
+    assert "yok" in runtime.get_internal_error()
     assert status["model_load_duration_ms"] is None
+
+
+def test_yukleme_hatasi_yerel_dosya_yolu_sizdirmaz():
+    """SDK hataları yerel yol ve `site-packages` yolu içerebiliyor.
+
+    Bunlar kullanıcıya gösterilen bir yüzeyde (`/api/runtime`) sızarsa kurulum
+    dizini, kullanıcı adı ve kütüphane sürümleri dışarı verilmiş olur. Gerçek
+    metin log'da kalmalı, durum sözlüğünde değil.
+    """
+    sizinti = (
+        r"OSError: [WinError 126] C:\Users\berat\proje\venv\Lib\site-packages"
+        r"\foundry_local\onnx.dll yüklenemedi; /home/ci/models/qwen3-4b eksik"
+    )
+
+    def leaking_loader(manager, alias, kind):
+        raise RuntimeError(sizinti)
+
+    runtime = make_runtime(client_loader=leaking_loader)
+
+    with pytest.raises(RuntimeError):
+        runtime.ensure_loaded()
+
+    serilestirilmis = json.dumps(runtime.get_status(), default=str)
+    for kalip in ("C:\\", "/home/", "site-packages", "onnx.dll", "WinError"):
+        assert kalip not in serilestirilmis, f"durum yerel ayrıntı sızdırıyor: {kalip}"
+
+    # Ayrıntı tamamen kaybolmuş da olmamalı: tanılama için içeride durmalı.
+    assert "site-packages" in runtime.get_internal_error()
+
+
+def test_basarili_yuklemeden_sonra_hata_alanlari_temizlenir():
+    """Yeniden deneme başarılıysa eski hata durumda kalmamalı."""
+    denemeler = []
+
+    def flaky_loader(manager, alias, kind):
+        denemeler.append(alias)
+        if len(denemeler) <= 1:
+            raise ModelNotReadyError("ilk denemede hata")
+        return f"client::{alias}"
+
+    runtime = make_runtime(client_loader=flaky_loader)
+    with pytest.raises(ModelNotReadyError):
+        runtime.ensure_loaded()
+
+    runtime.ensure_loaded()
+
+    status = runtime.get_status()
+    assert status["error"] is None
+    assert status["error_code"] is None
+    assert runtime.get_internal_error() is None
+
+
+# ── Yükleme penceresi ────────────────────────────────────────────
+# Sunucu "bu istek yüklemeyi başlattı mı" ile "yalnızca bekledi mi" ayrımını
+# bu pencereyi kendi başlangıç anıyla karşılaştırarak yapıyor.
+
+def test_yukleme_penceresi_baslangictan_once_bostur():
+    runtime = make_runtime()
+
+    assert runtime.load_window() == (None, None)
+
+
+def test_yukleme_penceresi_yuklemeyi_kapsar():
+    runtime = make_runtime()
+    once = time.perf_counter()
+
+    runtime.ensure_loaded()
+
+    sonra = time.perf_counter()
+    basladi, bitti = runtime.load_window()
+    assert basladi is not None and bitti is not None
+    assert once <= basladi <= bitti <= sonra
+
+
+def test_suren_yuklemede_pencere_acik_kalir():
+    """Yükleme sürerken bekleyen bir istek bunu 'hâlâ sürüyor' diye görmeli."""
+    yuklemede = threading.Event()
+    devam = threading.Event()
+
+    def slow_loader(manager, alias, kind):
+        yuklemede.set()
+        devam.wait(timeout=5)
+        return f"client::{alias}"
+
+    runtime = make_runtime(client_loader=slow_loader)
+    thread = threading.Thread(target=runtime.ensure_loaded)
+    thread.start()
+    yuklemede.wait(timeout=5)
+
+    basladi, bitti = runtime.load_window()
+    assert basladi is not None
+    assert bitti is None, "yükleme sürerken pencere kapanmış görünüyor"
+
+    devam.set()
+    thread.join(timeout=10)
+    assert runtime.load_window()[1] is not None
 
 
 def test_yarim_yuklenen_istemciler_yayinlanmaz():

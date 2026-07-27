@@ -47,6 +47,35 @@ class ModelNotReadyError(RuntimeError):
     """
 
 
+class GenerationFailedError(RuntimeError):
+    """Model üretim sırasında hata verdi.
+
+    Ayrı bir tip olmasının somut bir sebebi var: bu hata eskiden yakalanıp
+    **metne çevriliyor** ve akışa normal bir token gibi yazılıyordu. Sunucu da
+    bunu başarılı bir cevap sanıp `generated: true` raporluyordu — yani
+    başarısız bir üretim hem arayüzde hem ölçümlerde başarılı görünüyordu.
+
+    `original` yalnızca sunucu log'una yazılır; `PUBLIC_MESSAGE` istemciye
+    gider. SDK hata metni yerel dosya yolu içerebildiği için ikisi ayrı tutulur.
+    """
+
+    PUBLIC_MESSAGE = "Model yanıt üretemedi."
+
+    def __init__(self, original: BaseException) -> None:
+        super().__init__(f"{type(original).__name__}: {original}")
+        self.original = original
+        self.public_message = self.PUBLIC_MESSAGE
+
+
+# İstemciye gönderilen yükleme hatası. Gerçek istisna metni (dosya yolları,
+# site-packages, stack trace) yalnızca log'a yazılır.
+MODEL_LOAD_FAILED = "MODEL_LOAD_FAILED"
+PUBLIC_LOAD_ERROR = (
+    "Model yüklenemedi. Ayrıntılar için sunucu loglarını ya da "
+    "`python scripts/doctor.py` çıktısını kontrol edin."
+)
+
+
 # ── Durumlar ─────────────────────────────────────────────────────
 NOT_LOADED = "not_loaded"
 LOADING = "loading"
@@ -141,9 +170,22 @@ class FoundryRuntime:
         self._embed_client: Optional[Any] = None
 
         self._state = NOT_LOADED
-        self._error: Optional[str] = None
+        # İki ayrı hata alanı: `_error_internal` gerçek istisna metnidir (dosya
+        # yolu, SDK ayrıntısı içerebilir) ve yalnızca log'a/yerel araçlara gider;
+        # `_error_code` istemciye gönderilebilecek sabit bir koddur.
+        self._error_internal: Optional[str] = None
+        self._error_code: Optional[str] = None
         self._load_ms: Optional[float] = None
         self._load_count = 0
+
+        # Yükleme penceresi (`time.perf_counter()` işaretleri). Bir isteğin
+        # yüklemeyi *başlatıp başlatmadığını* mı yoksa yalnızca *beklediğini* mi
+        # ayırt etmek için gerekli: istek kendi `t0`'ını bu pencereyle
+        # karşılaştırır. İş parçacığına özel değişken kullanılamıyor, çünkü SSE
+        # jeneratörü anyio havuzunda parça parça, farklı iş parçacıklarında
+        # çalışabiliyor.
+        self._load_started_at: Optional[float] = None
+        self._load_finished_at: Optional[float] = None
 
         # Üretim kapısı: yerel çalışma zamanına aynı anda tek üretim girer.
         self._generation_lock = threading.Lock()
@@ -184,7 +226,11 @@ class FoundryRuntime:
                 ),
                 "model_load_duration_ms": self._load_ms,
                 "model_load_count": self._load_count,
-                "error": self._error,
+                # Ham istisna metni **bilinçli olarak** dışarı verilmiyor: SDK
+                # hataları yerel dosya yolu ve site-packages yolu içerebiliyor.
+                # Ayrıntı log'da; burada yalnızca sabit bir kod ve mesaj var.
+                "error_code": self._error_code,
+                "error": PUBLIC_LOAD_ERROR if self._error_code else None,
             }
 
         with self._counter_lock:
@@ -195,6 +241,24 @@ class FoundryRuntime:
             self.models_cached() if include_disk_check else None
         )
         return snapshot
+
+    def get_internal_error(self) -> Optional[str]:
+        """Gerçek istisna metni. **Yalnızca log ve yerel araçlar için.**
+
+        HTTP yanıtına konmamalı: dosya yolu ve SDK ayrıntısı içerebilir.
+        """
+        with self._status_lock:
+            return self._error_internal
+
+    def load_window(self) -> tuple[Optional[float], Optional[float]]:
+        """Son yüklemenin (başlangıç, bitiş) `perf_counter` işaretleri.
+
+        Bitiş `None` ise yükleme hâlâ sürüyor. Çağıran, kendi başlangıç anını
+        bu pencereyle karşılaştırarak yüklemeyi *kendisinin başlattığını* mı
+        yoksa yalnızca *beklediğini* mi ayırt eder.
+        """
+        with self._status_lock:
+            return self._load_started_at, self._load_finished_at
 
     def models_cached(self) -> Optional[bool]:
         """Her iki model de diskte mi? Yükleme yapmaz.
@@ -249,14 +313,17 @@ class FoundryRuntime:
 
     def _load_now(self) -> tuple[Any, Any, Any]:
         """`_load_lock` tutulurken çağrılır. Yarım yüklenmiş istemci yayınlamaz."""
+        started = time.perf_counter()
         with self._status_lock:
             self._state = LOADING
-            self._error = None
+            self._error_internal = None
+            self._error_code = None
+            self._load_started_at = started
+            self._load_finished_at = None
 
         logger.info(
             "model_load_started chat=%s embed=%s", self.chat_model, self.embed_model
         )
-        started = time.perf_counter()
 
         try:
             manager = self._manager_factory(self.app_name)
@@ -266,29 +333,37 @@ class FoundryRuntime:
             embed_client = self._client_loader(manager, self.embed_model, "embedding")
             chat_client = self._client_loader(manager, self.chat_model, "chat")
         except Exception as e:
-            elapsed_ms = (time.perf_counter() - started) * 1000
+            finished = time.perf_counter()
+            elapsed_ms = (finished - started) * 1000
             with self._status_lock:
                 self._state = ERROR
-                self._error = str(e)
+                self._error_internal = f"{type(e).__name__}: {e}"
+                self._error_code = MODEL_LOAD_FAILED
                 self._load_ms = None
+                self._load_finished_at = finished
                 self._manager = None
                 self._chat_client = None
                 self._embed_client = None
+            # Ayrıntı yalnızca burada: log yereldir, HTTP yanıtı değil.
             logger.error(
-                "model_load_failed duration_ms=%.0f error=%s",
+                "model_load_failed duration_ms=%.0f error=%s detail=%s",
                 elapsed_ms,
                 type(e).__name__,
+                e,
             )
             raise
 
-        elapsed_ms = (time.perf_counter() - started) * 1000
+        finished = time.perf_counter()
+        elapsed_ms = (finished - started) * 1000
         with self._status_lock:
             self._manager = manager
             self._embed_client = embed_client
             self._chat_client = chat_client
             self._state = READY
-            self._error = None
+            self._error_internal = None
+            self._error_code = None
             self._load_ms = elapsed_ms
+            self._load_finished_at = finished
             self._load_count += 1
 
         logger.info("model_load_finished duration_ms=%.0f", elapsed_ms)
