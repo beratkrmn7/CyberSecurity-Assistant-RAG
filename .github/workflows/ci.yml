@@ -3,7 +3,7 @@
 # Bu iş akışının kapsamı bilinçli olarak dar. Ne yaptığı kadar ne yapmadığı da
 # önemli, çünkü yeşil bir rozet "her şey test edildi" diye okunuyor:
 #
-#   Koşan       : sözdizimi denetimi + `model` işareti olmayan testler (175 test)
+#   Koşan       : sözdizimi denetimi + `model` işareti olmayan testler (188 test)
 #   Atlanan     : `@pytest.mark.db` testleri — `knowledge_base.db` depoya
 #                 konmuyor (`.gitignore`: `*.db`), üretilmesi NVD'den veri
 #                 çekmeyi gerektirir

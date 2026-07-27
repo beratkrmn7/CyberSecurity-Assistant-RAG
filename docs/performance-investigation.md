@@ -345,11 +345,58 @@ hesaplamaz — model yüklediğini raporluyordu.
 
 Artık üç ayrı soru üç ayrı alan: `triggered_model_load` (yüklemeyi bu istek mi
 başlattı), `waited_for_model_load` (bir yüklemeyi bekledi mi) ve `model_load_ms`.
-Çalışma zamanı bunun için yükleme penceresini (`load_window()`) tutuyor; istek
-kendi başlangıç anını bu pencereyle karşılaştırıyor. Modele hiç dokunmamış bir
-istekte üçü de sıfır/`false`. `model_was_loaded_for_request` geriye dönük
-uyumluluk için duruyor ve artık kesin bir anlamı var: "bekledi mi".
+Modele hiç dokunmamış bir istekte üçü de sıfır/`false`.
+`model_was_loaded_for_request` geriye dönük uyumluluk için duruyor ve artık
+kesin bir anlamı var: "bekledi mi".
 
 Test edilen dört durum: soğuk sunucuda içeriksiz red, soğuk sunucuda ilk gerçek
 soru, ısınmış istek, ve arka plan ısınması sürerken gelen istek (bekler ama
 başlatmaz).
+
+### 10.5 Sahiplik zaman damgasından çıkarılamaz (10.4'ün düzeltmesi)
+
+10.4'ün ilk uygulaması sahipliği yükleme penceresinden **çıkarıyordu**:
+
+```python
+triggered = load_started_at >= request_t0
+```
+
+Bu, eş zamanlı iki soğuk istekte yanlış cevap veriyor. İkisi de yükleme
+başlamadan *önce* başlar, dolayısıyla ikisi de `started_at >= t0` koşulunu
+sağlar ve **ikisi de** yüklemeyi başlattığını raporlar. Oysa `_load_lock`
+gereği yalnızca biri `_load_now()`'ı çalıştırır.
+
+Çıkarım yerine kayıt: `FoundryRuntime.attribute_loads(attribution)` bir isteğin
+`LoadAttribution` nesnesini **eşzamanlı bir çağrı bloğu** boyunca o anki iş
+parçacığına bağlar. `ensure_loaded()` içinde kilidi alıp yüklemeyi çalıştıran
+çağıran `initiated`, kilitte bekleyip hazır istemcileri bulan çağıran yalnızca
+`waited` işaretlenir. Kayıt nesnesi isteğe ait olduğu için SSE jeneratörü iki
+`yield` arasında iş parçacığı değiştirse bile işaret kaybolmaz; bağlama yalnızca
+`prepare_query()` ve `get_chat_client()` çağrıları gibi `yield` içermeyen bloklar
+boyunca sürüyor. `load_window()` gereksizleştiği için kaldırıldı — iki ayrı
+doğruluk kaynağı bırakmamak için.
+
+`model_load_ms` de artık isteğin **kendi beklediği** süre: başlatan istek için
+yükleme süresine eşit, sonradan gelip kilitte bekleyen istek için kendi payı.
+
+Regresyon testleri: sekiz eş zamanlı `ensure_loaded()` çağrısında (çalışma zamanı
+seviyesi) ve aynı anda gelen iki soğuk HTTP isteğinde (API seviyesi) tam olarak
+bir çağrı sahiplik raporluyor, hepsi beklediğini bildiriyor.
+
+### 10.6 Başarısız arayüz mesajları prompt'a sızıyordu
+
+Tarayıcı başarısız cevapları da `state.messages` içinde tutuyor (ekranda kalması
+için) ve bir sonraki `/api/ask` gövdesine geçmiş olarak **hepsini** ekliyordu.
+Sonuç: modele arayüz için üretilmiş HTML gidiyordu —
+
+```
+<b>Hata</b>Model yanıt üretemedi.
+```
+
+— yani modelin hiç üretmediği bir "asistan cevabı". Geçmiş kurgusu artık saf bir
+`buildHistory()` fonksiyonunda ve `failed` işaretli mesajları eliyor. Kullanıcı
+turları ve **reddedilen** cevaplar geçmişte kalıyor: red bir hata değil, gerçek
+bir cevaptır ve takip soruları ona dayanabilir.
+
+`tests/test_web.py` bu fonksiyonu kaynaktan çıkarıp Node ile gerçekten
+çalıştırıyor — dosyada kalıp aramak yerine davranışı ölçüyor.

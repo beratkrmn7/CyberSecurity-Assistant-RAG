@@ -75,7 +75,7 @@ ve oluştuğunda `scripts/doctor.py` bunu süreç listesinde gösteriyor.
 | Vektör deposu | SQLite (embedding'ler JSON string olarak) |
 | Benzerlik hesabı | NumPy (normalize edilmiş vektörlerde iç çarpım) |
 | Retrieval | Hibrit: kosinüs + IDF ağırlıklı sözcüksel kapsama |
-| Test | pytest (208 test; 184'ü model gerektirmiyor, model/db gerektirenler işaretli) |
+| Test | pytest (221 test; 197'si model gerektirmiyor, model/db gerektirenler işaretli) |
 | Web sunucusu | FastAPI + Uvicorn |
 | Web arayüzü | Bağımlılıksız HTML/CSS/JS (framework yok) |
 | Cevap akışı | Server-Sent Events |
@@ -348,15 +348,22 @@ bir yüklemeyi bekledi" farklı şeyler:
 
 | Alan | Anlamı |
 |---|---|
-| `triggered_model_load` | yükleme **bu isteğin içinde başladı** mı |
+| `triggered_model_load` | yüklemeyi **fiilen bu istek çalıştırdı** mı — yükleme başına yalnızca **bir** istek |
 | `waited_for_model_load` | istek bir yüklemenin bitmesini **bekledi** mi (arka plan ısınması sürerken gelen istek bekler ama başlatmaz) |
-| `model_load_ms` | beklenen yüklemenin süresi; beklenmediyse `0` |
+| `model_load_ms` | bu isteğin yükleme için beklediği süre; beklemediyse `0` |
 | `model_was_loaded_for_request` | **geriye dönük uyumluluk için korundu**; `waited_for_model_load` ile aynı değeri taşır |
 
+Sahiplik **tahmin edilmiyor**: `FoundryRuntime` yükleme kilidini alıp yüklemeyi
+çalıştıran çağıranı isteğe ait bir kayda (`LoadAttribution`) işaretliyor.
+Önceki sürüm bunu zaman damgasından çıkarıyordu ("yükleme penceresi isteğin
+başlangıcından sonra mı başladı") ve aynı anda gelen iki soğuk istekte
+**ikisi de** `triggered_model_load: true` raporluyordu — ikisi de yükleme
+başlamadan önce başladığı için. Artık ikisinden yalnızca biri sahiplenir,
+diğeri yalnızca `waited_for_model_load` bildirir.
+
 Modele hiç dokunmayan istekler (ör. içerik kapısında reddedilen "cevap ver")
-soğuk sunucuda bile bu alanların hepsini `false`/`0` raporlar — eskiden yalnızca
-"çalışma zamanı hazır mıydı" diye bakıldığı için bu istekler yükleme yapmış gibi
-görünüyordu.
+soğuk sunucuda bile bu alanların hepsini `false`/`0` raporlar: yükleme yoluna
+hiç girmedikleri için kayıtları boş kalır.
 
 Üretim başarısız olursa (`generation_failed: true`) `generated` **`false`** kalır,
 `done` olayı yayınlanmaz ve istemci o cevaba kaynak iliştirmez.
@@ -846,6 +853,7 @@ testlerini çalıştırabilir.
 | `tests/test_api.py` | HTTP sözleşmesi, SSE aşama sırası, `request_id`, metrik alanları, üretim hatası akışı, hata metninin yol sızdırmaması, çevrimdışı varlık denetimi, dosya adı temizleme | Hayır (sahte çalışma zamanı) |
 | `tests/test_generation.py` | Üretim hatasının tipli yükselmesi (gerçek `stream_completion()` yolundan; yalnızca SDK istemcisi sahte), hatanın metne çevrilmemesi | Hayır (sahte SDK istemcisi) |
 | `tests/test_launcher.py` | `scripts/run_app.py` her zaman `workers=1` ve `reload=False` geçer; `WEB_CONCURRENCY` bunu değiştiremez | Hayır |
+| `tests/test_web.py` | Arayüzün gönderdiği sohbet geçmişi: başarısız mesajlar elenir, başarılı ve reddedilen turlar korunur (`buildHistory` Node ile koşturulur) | Hayır (Node yoksa atlanır) |
 | `tests/test_retrieval.py` | Kapı kararları (17 sorguluk fonksiyonel tablo), takip soruları, filtreler, sözcüksel skor | Evet (kapı testleri) |
 
 ### Sürekli entegrasyon (CI)
@@ -861,7 +869,7 @@ pytest -m "not model"
 
 | Küme | CI | Yerel |
 |---|---|---|
-| Model gerektirmeyen testler (175) | ✅ koşar | ✅ |
+| Model gerektirmeyen testler (188) | ✅ koşar | ✅ |
 | `@pytest.mark.db` testleri (9) | ⏭️ atlanır — `knowledge_base.db` depoda yok (`.gitignore`) | ✅ veritabanı üretilmişse |
 | `@pytest.mark.model` testleri (24) | ❌ hiç koşmaz — ~3.3 GB model indirmek gerekirdi | ✅ modeller kuruluysa |
 
