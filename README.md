@@ -998,8 +998,8 @@ pytest -m "not model"
 
 | Küme | CI | Yerel |
 |---|---|---|
-| Model gerektirmeyen testler (188) | ✅ koşar | ✅ |
-| `@pytest.mark.db` testleri (9) | ⏭️ atlanır — `knowledge_base.db` depoda yok (`.gitignore`) | ✅ veritabanı üretilmişse |
+| Model gerektirmeyen testler (314) | ✅ koşar | ✅ |
+| `@pytest.mark.db` testleri (33) | ⏭️ atlanır — `knowledge_base.db` depoda yok (`.gitignore`) | ✅ veritabanı üretilmişse |
 | `@pytest.mark.model` testleri (24) | ❌ hiç koşmaz — ~3.3 GB model indirmek gerekirdi | ✅ modeller kuruluysa |
 
 Yani yeşil bir CI rozeti **"modeller de test edildi" anlamına gelmez**: retrieval
