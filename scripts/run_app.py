@@ -79,14 +79,21 @@ def main(argv=None) -> int:
     print("  `--direct` ile çalıştırılırsa ikinci bir model kopyası yükler.")
     print()
 
-    # workers verilmiyor: tek işçi tek model kopyası demek. reload=False açıkça
-    # yazılıyor ki varsayılan değişse bile davranış sabit kalsın.
+    # `workers=1` açıkça veriliyor. Önceki `workers=None` yanıltıcıydı:
+    # Uvicorn'un `Config` sınıfı işçi sayısı None ise `WEB_CONCURRENCY` ortam
+    # değişkenine bakıyor (`uvicorn/config.py`: `if workers is None and
+    # "WEB_CONCURRENCY" in os.environ`). Yani dışarıdan `WEB_CONCURRENCY=4`
+    # ayarlanmış bir kabuk bu betiği dört işçiyle — dört ayrı model kopyasıyla —
+    # başlatabilirdi. Sayı açıkça verildiğinde o dal hiç çalışmaz.
+    #
+    # `reload=False` de açıkça yazılıyor ki varsayılan değişse bile davranış
+    # sabit kalsın: yeniden başlatma yüklü modelleri bellekten düşürür.
     uvicorn.run(
         "server:app",
         host=args.host,
         port=args.port,
         reload=False,
-        workers=None,
+        workers=1,
         log_level=os.getenv("LOG_LEVEL", "info").lower(),
     )
     return 0
