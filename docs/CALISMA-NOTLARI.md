@@ -103,7 +103,35 @@ sağlanmıyorsa **atlanır, başarısız olmaz** — modelleri indirmemiş biri 
 
 ---
 
-## AÇIK SORUNLAR
+## ÇÖZÜLENLER
+
+### S1 — İlk soruda ~120 saniye bekleme  ✅ ÇÖZÜLDÜ (2026-07-27)
+
+Çözüldü ve ölçüldü. Tam inceleme:
+[`performance-investigation.md`](performance-investigation.md).
+
+Aşağıdaki eski teşhis **kısmen doğruydu**: tembel yükleme gerçekten baskın
+sebepti, ama tek sebep değildi. Ölçüm iki şey daha ortaya çıkardı:
+
+1. **Her süreç kendi model kopyasını yüklüyordu.** Foundry Local SDK'sı yerel
+   DLL'i süreç içinde `ctypes` ile yüklüyor, yani `cli_app.py` ile sunucu iki
+   ayrı çıkarım motoru demekti. İkisi aynı anda çalışırken cevap süresi
+   31 sn → 78 sn (×2.5). CLI artık varsayılan olarak sunucuya bağlanıyor.
+2. **Sunucu iki üretimi paralel çalıştırıyordu.** İki eş zamanlı tarayıcı
+   isteğinin ikisi de aynı anda üretime giriyor ve ikisi de yavaşlıyordu
+   (28 sn → ~48 sn). Artık üretim kapısı var; bekleyen istek sıra süresini
+   raporluyor.
+
+Ayrıca çürüyen bir hipotez: **"gecikme HTML/SSE taşımasından geliyor"** —
+ölçüldü, taşıma yükü istek başına 3-21 ms, toplam sürenin %0.05'i.
+
+Yapılanlar: `src/foundry_runtime.py` (kilitli tek yükleme + üretim kapısı),
+açılışta arka plan ısınması (`PRELOAD_MODELS`, ölçüm: 16.8 sn'de hazır, sayfa
+89 ms'de açılıyor), `/api/runtime`, istek başına metrikler, `scripts/run_app.py`,
+`scripts/doctor.py`, `scripts/benchmark_latency.py`.
+
+<details>
+<summary>Eski (kısmen yanlış) teşhis — kayıt için</summary>
 
 ### S1 — İlk soruda ~120 saniye bekleme  (öncelik: yüksek, çözümü kolay)
 
@@ -125,6 +153,12 @@ sonraki sorular = prefill (~22 sn)                                       ≈  32
 yükle. Sayfa yine anında açılır, kullanıcı okurken/yazarken model ısınır, ilk
 soru 120 yerine ~32 saniye sürer. FastAPI `lifespan` içinde bir thread yeter.
 Arayüz de "modeller hazırlanıyor" durumunu `/api/meta` üzerinden gösterebilir.
+
+</details>
+
+---
+
+## AÇIK SORUNLAR
 
 ### S2 — Cevap "harf harf" yavaş yazılıyor  (öncelik: orta, çözümü zor)
 
@@ -192,7 +226,10 @@ Deney artıkları (4.0 GB) silinebilir; gerekirse
 
 ## Nereden devam edilir
 
-1. **S1'i çöz** — en yüksek fayda/emek oranı. İlk soru 120 → 32 saniyeye iner.
-2. **S3'ü çöz** — tek komut, severity filtresi anlamlı hale gelir.
+1. ~~**S1'i çöz**~~ — ✅ yapıldı (2026-07-27). İlk soru artık ısınma sayesinde
+   yükleme maliyeti ödemiyor; ölçümler `docs/benchmarks/` altında.
+2. **S3'ü çöz** — tek komut, severity filtresi anlamlı hale gelir. `doctor.py`
+   artık bunu her koşumda uyarı olarak hatırlatıyor.
 3. `qwen3.5-2b-text`'i ölç (S2) — hız/kalite arasında ara nokta var mı?
+   Artık `scripts/benchmark_latency.py` ile uçtan uca karşılaştırılabilir.
 4. Sunum hazırlığı.
