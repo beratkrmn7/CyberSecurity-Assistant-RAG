@@ -110,30 +110,154 @@ Bu adımı atlarsan modeller ilk soruda otomatik iner, ama indirme yarımken sor
 `Model path does not exist` hatası alırsın. Modeller `~/.cybersec-rag-assistant/cache/models/`
 altına kaydedilir (yol `.env` içindeki `APP_NAME`'den türetilir).
 
-### 2. CVE verisini çek
+### 2. Bilgi tabanını kur (tek komut)
 
 ```bash
-python scripts/fetch_nvd.py --severity CRITICAL HIGH --per-severity 50
+python scripts/build_knowledge_base.py \
+    --fetch-nvd --fetch-kev --fetch-attack --download-reports --reset
 ```
 
-Tek seviye çekersen severity filtresi işlevsiz kalır, o yüzden en az iki seviye önerilir.
+Bu komut dört kaynağı indirir, chunk'lara çevirir, vektörler ve veritabanını kurar.
+Sonunda kaynak başına indirilen kayıt, eklenen/atlanan chunk, başarısız kaynaklar,
+toplam chunk ve kaynak/severity dağılımını yazdırır.
 
-### 3. (Opsiyonel) CTI raporu ekle
-
-PDF raporlarını `data/reports/` klasörüne kopyala. Alternatif olarak uygulama
-çalışırken kenar çubuğundaki yükleme kutusunu kullanabilirsin (veritabanını sıfırlamaz,
-üzerine ekler).
-
-### 4. Veritabanını oluştur
+Adımları tek tek çalıştırmak istersen:
 
 ```bash
-python scripts/ingest_data.py
+python scripts/fetch_nvd.py                 # NVD CVE kayıtları
+python scripts/fetch_cisa_kev.py            # CISA KEV kataloğu
+python scripts/fetch_mitre_attack.py        # MITRE ATT&CK (STIX)
+python scripts/download_public_reports.py   # kamuya açık CTI raporları (PDF)
+python scripts/ingest_data.py --reset       # vektörle ve veritabanını kur
 ```
 
-Bu betik `chunks` tablosunu **sıfırdan doldurur** (mevcut kayıtları siler). Dokümanları
-değiştirdiğinde çalıştır.
+Neyin üretileceğini modele hiç dokunmadan görmek için:
 
-### 5. Çalıştır
+```bash
+python scripts/ingest_data.py --dry-run
+```
+
+### 3. Desteklenen veri kaynakları
+
+| Kaynak | `source` | `source_type` | İçerik |
+|---|---|---|---|
+| [NVD CVE API 2.0](https://nvd.nist.gov/developers/vulnerabilities) | `nvd` | `nvd-cve` | CVE ID, açıklama, severity, CVSS skoru/vektörü, CWE, yayın/güncelleme tarihi, referanslar, etkilenen satıcı/ürün |
+| [CISA KEV](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) | `cisa-kev` | `cisa-kev` | Vahşi doğada istismar edildiği doğrulanmış CVE'ler; satıcı/ürün, zafiyet adı, eklenme ve son tarih, gerekli aksiyon, **bilinen fidye yazılımı kullanımı** |
+| [MITRE ATT&CK](https://attack.mitre.org/) (Enterprise STIX) | `mitre-attack-group`, `-technique`, `-software`, `-campaign`, `-relationship` | `mitre-attack` | Tehdit grupları, teknikler ve alt teknikler, yazılım/zararlı, kampanyalar, grup → teknik ve grup → yazılım ilişkileri |
+| Kamuya açık CTI raporları | PDF dosya adı | `report-pdf` | CISA/NSA/FBI ortak danışma belgeleri, FBI IC3 raporları, Google Threat Analysis Group zero-day incelemesi |
+
+Varsayılan hacim: 300 CRITICAL + 500 HIGH + 300 MEDIUM CVE (son 24 ay), 400 KEV
+kaydı, ~750 ATT&CK chunk'ı ve 10 PDF rapor — toplam **~2.800 chunk**. LOW
+severity varsayılan olarak çekilmiyor.
+
+> NVD taraması son 24 aylık yayın penceresini **en yeniden eskiye** doğru tarar ve
+> hedef sayıya ulaşınca durur. Yani varsayılan ayarlarla kayıtlar pencerenin en
+> güncel diliminden gelir. Tüm aralığa yayılmış bir örneklem istiyorsan
+> `--start-date` / `--end-date` ile daha dar pencereler verip birkaç kez çalıştır.
+
+#### NVD API anahtarı (opsiyonel ama önerilir)
+
+NVD, anahtarsız istemcileri 30 saniyede **5 istek** ile sınırlıyor; anahtarla bu
+sınır **50 isteğe** çıkıyor. Anahtarı <https://nvd.nist.gov/developers/request-an-api-key>
+adresinden ücretsiz alıp `.env` dosyasına yazabilirsin:
+
+```
+NVD_API_KEY=buraya-anahtarin
+```
+
+Anahtar yoksa betik uyarır ve istekler arasında 6 saniye bekleyerek devam eder.
+Diğer üç kaynak (KEV, ATT&CK, PDF) anahtar gerektirmiyor.
+
+#### Kaynak lisansları ve atıf
+
+| Kaynak | Durum |
+|---|---|
+| NVD | ABD hükümeti tarafından üretilen kamuya açık veri; NIST atıf ve "NVD tarafından onaylanmadığı" beyanını ister. Veri NIST'e aittir. |
+| CISA KEV | ABD hükümeti eseri, kamu malı. CISA'nın kendi yayımladığı makine okunabilir feed kullanılıyor. |
+| MITRE ATT&CK | © MITRE Corporation, [ATT&CK Kullanım Koşulları](https://attack.mitre.org/resources/legal-and-branding/terms-of-use/) uyarınca atıfla kullanılabilir. |
+| PDF raporlar | Yayıncılarının (CISA, NSA, FBI, Google) kamuya açık olarak yayımladığı belgeler. Depoya **kopyalanmıyor**; yalnızca indirme adresleri ve SHA-256 özetleri `data/reports/manifest.json` içinde kayıtlı. |
+
+Bu proje bir staj çalışmasıdır ve hiçbir kurumu temsil etmez.
+
+### 4. (Opsiyonel) Kendi CTI raporunu ekle
+
+PDF raporlarını `data/reports/` klasörüne kopyala ve `python scripts/ingest_data.py`
+çalıştır. Alternatif olarak uygulama çalışırken arayüzdeki yükleme kutusunu
+kullanabilirsin — veritabanını sıfırlamaz, üzerine ekler.
+
+Aynı belge ikinci kez yüklenirse chunk'lar tekrarlanmaz: tekilleştirme dosya adına
+değil, belgenin SHA-256 özetine bakar. Arayüz bu durumu "zaten bilgi tabanında"
+diye bildirir.
+
+### 5. Artımlı güncelleme, yedek ve sıfırlama
+
+`scripts/ingest_data.py`'nin iki modu var:
+
+| Komut | Davranış |
+|---|---|
+| `python scripts/ingest_data.py` | **Artımlı (varsayılan).** Mevcut satırlara dokunmaz, yalnızca yeni kayıtları ekler. Aynı girdiyle tekrar çalıştırmak satır sayısını değiştirmez. |
+| `python scripts/ingest_data.py --reset` | **Tam yeniden kurulum.** Önce `knowledge_base.backup-<zaman>.db` yedeğini alır, sonra geçici bir dosyaya kurup bitince hedefin üzerine taşır. |
+
+`--reset` sırasında kurulum başarısız olursa hedef veritabanına **hiç dokunulmaz**:
+eski bilgi tabanı yerinde kalır ve yarım kalan geçici dosya silinir.
+
+Bir yedeğe dönmek için dosyayı geri kopyalaman yeterli:
+
+```bash
+cp knowledge_base.backup-20260727-173000.db knowledge_base.db
+```
+
+Yedekler `*.db` kuralıyla gitignore kapsamında; diskte birikirse elle silebilirsin.
+
+### 6. Kaynak ve severity sayımlarını görmek
+
+```bash
+sqlite3 knowledge_base.db "SELECT source_type, COUNT(*) FROM chunks GROUP BY source_type;"
+sqlite3 knowledge_base.db "SELECT severity, COUNT(*) FROM chunks GROUP BY severity;"
+sqlite3 knowledge_base.db "SELECT source, COUNT(*) FROM chunks GROUP BY source ORDER BY 2 DESC;"
+```
+
+`sqlite3` kurulu değilse aynı bilgi Python'dan da alınabilir:
+
+```bash
+python -c "from src import knowledge_base as kb; c=kb.connect('knowledge_base.db'); print(kb.counts_by_source_type(c)); print(kb.counts_by_severity(c))"
+```
+
+Arayüz de açılışta toplam chunk sayısını ve mevcut kaynak/severity filtrelerini
+`/api/meta` üzerinden gösteriyor.
+
+### 7. Beklenen kurulum süresi
+
+Ölçüm: Windows 11, CPU üzerinde `qwen3-embedding-0.6b`.
+
+| Adım | Süre |
+|---|---|
+| NVD indirme (anahtarsız, 1.100 kayıt) | ~1 dk |
+| CISA KEV indirme | ~5 sn |
+| MITRE ATT&CK indirme (~53 MB STIX) | ~1-2 dk |
+| 10 PDF raporun indirilmesi | ~1 dk |
+| **Vektörleme (~2.800 chunk)** | **~60-75 dk** |
+| Değişmemiş veriyle ikinci ingest | ~1 dk (embedding hesaplanmaz) |
+
+Süreyi domine eden adım vektörleme. Artımlı mod bunu tekrar ödetmez: var olan
+kimlikler embedding çağrısından **önce** elenir.
+
+### 8. Üretilen dosyalar ve gitignore
+
+Aşağıdakiler betiklerle yeniden üretilebildiği için depoya girmez:
+
+```
+knowledge_base.db, knowledge_base.backup-*.db, *.db-wal, *.db-shm
+data/cve_sample.json, data/cisa_kev.json, data/mitre_attack.json
+data/reports/*.pdf
+```
+
+Depoya giren tek veri dosyası `data/reports/manifest.json`: hangi raporun hangi
+adresten, ne zaman ve hangi SHA-256 özetiyle indirildiğinin kaydı. Bir de
+`tests/fixtures/sample-report.pdf` var — testler için üretilmiş 963 baytlık,
+sentetik içerikli küçük bir PDF.
+
+### 9. Çalıştır
 
 ```bash
 python scripts/run_app.py      # web arayüzü → http://127.0.0.1:8000
@@ -854,6 +978,11 @@ testlerini çalıştırabilir.
 | `tests/test_generation.py` | Üretim hatasının tipli yükselmesi (gerçek `stream_completion()` yolundan; yalnızca SDK istemcisi sahte), hatanın metne çevrilmemesi | Hayır (sahte SDK istemcisi) |
 | `tests/test_launcher.py` | `scripts/run_app.py` her zaman `workers=1` ve `reload=False` geçer; `WEB_CONCURRENCY` bunu değiştiremez | Hayır |
 | `tests/test_web.py` | Arayüzün gönderdiği sohbet geçmişi: başarısız mesajlar elenir, başarılı ve reddedilen turlar korunur (`buildHistory` Node ile koşturulur) | Hayır (Node yoksa atlanır) |
+| `tests/test_knowledge_base.py` | Eski şemadan göç (satırlar korunur), `chunk_uid` üretimi, UNIQUE kısıtı, yedek alma ve sıfırlama | Hayır |
+| `tests/test_fetchers.py` | NVD sayfalaması ve 120 günlük tarih pencereleri, reddedilen CVE'lerin elenmesi, CVE ID tekilleştirmesi, başarısız indirmenin geçerli dosyayı ezmemesi, KEV fidye yazılımı metadata'sı, ATT&CK ilişki kurulumu, geri çekilmiş nesnelerin atlanması | Hayır (sahte HTTP) |
+| `tests/test_reports.py` | PDF doğrulama (durum, içerik tipi, `%PDF-` başlığı, 30 MB sınırı), HTML hata sayfasının reddi, manifest alanları, başarısızlığın diğer indirmeleri durdurmaması | Hayır (sahte HTTP) |
+| `tests/test_ingest.py` | Tekrarlanan ingest'in satır sayısını artırmaması, PDF'in SHA-256 ile tekilleştirilmesi, arayüzden tekrar yüklemenin chunk çoğaltmaması, `--reset` yedeği, başarısız kurulumun veritabanına dokunmaması, chunk metadata'sı | Hayır (sahte embedding) |
+| `tests/test_eval_set.py` | Değerlendirme setinin kapsamı, `judge()` kuralları, `MIN_SCORE`/`TOP_K` sınırlarının uygulanması, kurulum raporunun bölümleri | Hayır (sahte retrieval) |
 | `tests/test_retrieval.py` | Kapı kararları (17 sorguluk fonksiyonel tablo), takip soruları, filtreler, sözcüksel skor | Evet (kapı testleri) |
 
 ### Sürekli entegrasyon (CI)
@@ -869,8 +998,8 @@ pytest -m "not model"
 
 | Küme | CI | Yerel |
 |---|---|---|
-| Model gerektirmeyen testler (188) | ✅ koşar | ✅ |
-| `@pytest.mark.db` testleri (9) | ⏭️ atlanır — `knowledge_base.db` depoda yok (`.gitignore`) | ✅ veritabanı üretilmişse |
+| Model gerektirmeyen testler (314) | ✅ koşar | ✅ |
+| `@pytest.mark.db` testleri (33) | ⏭️ atlanır — `knowledge_base.db` depoda yok (`.gitignore`) | ✅ veritabanı üretilmişse |
 | `@pytest.mark.model` testleri (24) | ❌ hiç koşmaz — ~3.3 GB model indirmek gerekirdi | ✅ modeller kuruluysa |
 
 Yani yeşil bir CI rozeti **"modeller de test edildi" anlamına gelmez**: retrieval
@@ -957,14 +1086,22 @@ regresyonu yakalamak için değil:
 ├── src/
 │   ├── rag_core.py           # Retrieval + generation (arayüzden bağımsız)
 │   ├── foundry_runtime.py    # Model yaşam döngüsü + üretim kapısı (tek sahip)
+│   ├── knowledge_base.py     # Şema, göç, tekilleştirme, yedekleme (modelden bağımsız)
+│   ├── knowledge_chunks.py   # Normalize kayıtlardan RAG chunk metni üretir
+│   ├── http_fetch.py         # Yeniden denemeli GET + atomik JSON yazma
 │   └── chunking.py           # Metin çıkarma ve parçalama
 ├── scripts/
 │   ├── run_app.py            # Demo başlatıcısı: tek süreç, reload yok
 │   ├── doctor.py             # Ortam / model / EP / süreç tanılaması
 │   ├── benchmark_latency.py  # API gecikmesi + yapısal kontroller
 │   ├── download_models.py    # Foundry Local modellerini önden indirir
-│   ├── fetch_nvd.py          # NVD API'sinden CVE çeker
-│   ├── ingest_data.py        # CVE + PDF verilerini vektörleyip SQLite'a yazar
+│   ├── build_knowledge_base.py     # Tek komutla indir + ingest + rapor
+│   ├── fetch_nvd.py                # NVD API'sinden CVE çeker (sayfalı, tarih pencereli)
+│   ├── fetch_cisa_kev.py           # CISA KEV kataloğunu çeker
+│   ├── fetch_mitre_attack.py       # MITRE ATT&CK STIX paketini çeker
+│   ├── download_public_reports.py  # Kamuya açık CTI raporlarını indirir + manifest
+│   ├── ingest_data.py              # Vektörleyip SQLite'a yazar (artımlı / --reset)
+│   ├── eval_knowledge_retrieval.py # Kaynak kategorisi bazlı retrieval ölçümü
 │   ├── eval_retrieval.py     # Kapı sinyallerini etiketli probe setinde karşılaştırır
 │   ├── eval_hybrid.py        # Hibrit skorun beta/eşik ızgarasını tarar
 │   └── eval_models.py        # Sohbet modellerini aynı bağlamda karşılaştırır
@@ -974,14 +1111,25 @@ regresyonu yakalamak için değil:
 │   └── model-comparison.md   # eval_models.py çıktısı
 ├── tests/
 │   ├── conftest.py           # db / model işaretleri ve atlama mantığı
+│   ├── fixtures/
+│   │   └── sample-report.pdf # 963 baytlık sentetik PDF (chunk + hash testleri)
 │   ├── test_text.py          # Saf metin fonksiyonları
 │   ├── test_retrieval.py     # Kapı kararlarının fonksiyonel tablosu
 │   ├── test_runtime.py       # Eşzamanlılık: tek yükleme, üretim kapısı
 │   ├── test_cli.py           # CLI SSE çözümleme ve istek gövdesi
-│   └── test_api.py           # HTTP sözleşmesi, SSE akışı, metrikler, güvenlik
+│   ├── test_api.py           # HTTP sözleşmesi, SSE akışı, metrikler, güvenlik
+│   ├── test_knowledge_base.py# Şema göçü, tekilleştirme, yedek/sıfırlama
+│   ├── test_fetchers.py      # NVD sayfalama/pencere, KEV, ATT&CK (sahte HTTP)
+│   ├── test_reports.py       # PDF doğrulama ve manifest kuralları
+│   ├── test_ingest.py        # İdempotentlik, PDF hash tekilleştirmesi
+│   └── test_eval_set.py      # Değerlendirme kuralları ve kurulum raporu
 ├── data/
 │   ├── cve_sample.json       # fetch_nvd.py çıktısı (gitignore)
-│   └── reports/              # CTI PDF'leri (gitignore)
+│   ├── cisa_kev.json         # fetch_cisa_kev.py çıktısı (gitignore)
+│   ├── mitre_attack.json     # fetch_mitre_attack.py çıktısı (gitignore)
+│   └── reports/
+│       ├── manifest.json     # İndirilen raporların kaydı (**depoda**)
+│       └── *.pdf             # CTI PDF'leri (gitignore)
 ├── knowledge_base.db         # SQLite vektör veritabanı (gitignore)
 ├── .env.example
 └── requirements.txt
@@ -993,3 +1141,5 @@ regresyonu yakalamak için değil:
 - [Tutorial: Build a RAG application with Foundry Local](https://learn.microsoft.com/azure/ai-foundry/foundry-local/tutorials/chat-application-with-open-web-ui)
 - [Building Your First Local RAG Application with Foundry Local](https://techcommunity.microsoft.com/blog/azuredevcommunityblog/building-your-first-local-rag-application-with-foundry-local/4501968)
 - [NVD CVE API](https://nvd.nist.gov/developers/vulnerabilities)
+- [CISA Known Exploited Vulnerabilities Catalog](https://www.cisa.gov/known-exploited-vulnerabilities-catalog)
+- [MITRE ATT&CK](https://attack.mitre.org/) — [STIX veri deposu](https://github.com/mitre-attack/attack-stix-data)

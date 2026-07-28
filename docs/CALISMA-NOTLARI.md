@@ -205,15 +205,65 @@ optimizasyon yok; sorun CPU üzerinde 4B parametreli modelin decode hızı.
 - **Geri dön:** `.env` içinde `MODEL_NAME=qwen2.5-1.5b` + `TOP_K=3`. Kod
   değişikliği gerekmez; `/no_think` mantığı model ailesine göre otomatik.
 
-### S3 — Veritabanında yalnızca `CRITICAL` severity var
+### ~~S3 — Veritabanında yalnızca `CRITICAL` severity var~~ ✅ çözüldü (2026-07-27)
 
-Severity filtresi tek seçenekle işlevsiz. README'nin kurulum adımı zaten en az
-iki seviye çekmeyi öneriyor:
+Severity filtresi tek seçenekle işlevsizdi. `scripts/fetch_nvd.py` artık
+varsayılan olarak üç seviyeyi birden çekiyor (300 CRITICAL / 500 HIGH /
+300 MEDIUM), dolayısıyla filtre kendiliğinden anlamlı:
 
 ```bash
-python scripts/fetch_nvd.py --severity CRITICAL HIGH --per-severity 50
-python scripts/ingest_data.py
+python scripts/build_knowledge_base.py --fetch-all --reset
 ```
+
+Not: eski `--per-severity` bayrağı kaldırıldı; yerine severity başına hedef
+alan `--target CRITICAL=300` biçimi geldi.
+
+### ~~S5 — Bilgi tabanı kurulumu PDF'lerde düşüyor~~ ✅ çözüldü (2026-07-28)
+
+**Gözlem:** `--reset` kurulumu iki kez yarıda kaldı. İkincisinde yapısal
+kaynaklar (NVD 1100, KEV 400, ATT&CK 749) bittikten sonra ilk PDF'te
+`FoundryLocalException: Operation was cancelled` ile düştü ve 45 dakikalık iş
+çöpe gitti.
+
+**Kök neden — `smart_chunk_text`:** kelime limitini **tek başına** aşan bir cümle
+hiç bölünmüyordu. CTI raporlarındaki IOC/hash tabloları noktalama içermediği
+için tek bir dev "cümle" olarak çıkıyor; 11 raporun 8'inde 3000 karakteri aşan
+19 chunk vardı, en büyüğü 8415 karakter.
+
+**Neden bu bir zaman aşımına dönüşüyor** — embedding maliyeti uzunlukla doğrusal
+değil:
+
+| Chunk | Süre |
+|---|---|
+| 3062 karakter | 3.0 sn |
+| 5108 karakter | 18.1 sn |
+| 6122 karakter | 40.8 sn (yük altında iptal) |
+
+Aynı 6122 karakterlik metin ölçümde iki kez iptal edildi (132 sn, 134 sn),
+üçüncü denemede başarıyla vektörlendi — yani arıza **geçici**.
+
+**Yapılanlar:**
+
+1. `src/chunking.py`: `MAX_CHUNK_CHARS = 3000` (ölçülen düz bölgenin ucu) ve tek
+   başına sınırı aşan cümleyi kelime pencerelerine bölen `_split_oversized`.
+   Sözcük sınırında kesiliyor: bir hash'i ortadan bölmek onu aranamaz yapardı.
+2. `scripts/ingest_data.py`: tekil embedding yolunda **hiç hata yakalama yoktu**.
+   Artık her metin 3 kez deneniyor; yine olmazsa o chunk atlanıyor, `failures`
+   listesine yazılıyor, özette sayısıyla raporlanıyor ve çıkış kodu 1 oluyor.
+   *Hepsi* başarısızsa bu arıza sayılıp hata fırlatılıyor — yoksa `--reset`
+   çalışan bir bilgi tabanını boş dosyayla değiştirebilirdi.
+3. Yarıda kalan kurulumun bıraktığı satırlar: `documents` kaydı yazılmadan
+   kesilince, araya parçalama değişikliği girerse o satırlar hiçbir güncel
+   kimlikle eşleşmiyor ve kimse silmiyordu. `delete_stale_document_chunks`
+   karşılığı olmayanları atıyor (bu kurulumda 2 satır), geçerli 14 satır
+   yeniden vektörlenmeden korundu.
+4. `documents.chunk_count` artık "bu turda eklenen" değil **veritabanındaki
+   gerçek satır sayısı**; eskisi sürdürülen kurulumdan sonra atlanan chunk
+   sayısını olduğundan az raporluyordu (`src/rag_core.py` yükleme yolunda da).
+
+**Bilinen sınır:** `max_chars`'tan uzun **tek bir sözcük** hâlâ bölünmüyor.
+Uydurma bir yerde kesmektense sınırın aşıldığı görünür kalsın diye böyle;
+ikinci savunma hattı (3 deneme + atla) bunu zaten kurtarıyor.
 
 ### S4 — `app.py` (Streamlit) bakımsız
 
@@ -250,8 +300,11 @@ Deney artıkları (4.0 GB) silinebilir; gerekirse
 
 1. ~~**S1'i çöz**~~ — ✅ yapıldı (2026-07-27). İlk soru artık ısınma sayesinde
    yükleme maliyeti ödemiyor; ölçümler `docs/benchmarks/` altında.
-2. **S3'ü çöz** — tek komut, severity filtresi anlamlı hale gelir. `doctor.py`
-   artık bunu her koşumda uyarı olarak hatırlatıyor.
+2. ~~**S3'ü çöz**~~ — ✅ yapıldı (2026-07-27). Bilgi tabanı NVD'nin yanına CISA
+   KEV, MITRE ATT&CK ve kamuya açık CTI raporlarını da aldı; kurulum tek komuta
+   indi (`scripts/build_knowledge_base.py`) ve ingest artımlı/idempotent hale
+   geldi. Kalan sınır: NVD taraması 24 aylık pencereyi en yeniden tarayıp hedefe
+   ulaşınca durduğu için kayıtlar pencerenin güncel dilimine yığılıyor.
 3. `qwen3.5-2b-text`'i ölç (S2) — hız/kalite arasında ara nokta var mı?
    Artık `scripts/benchmark_latency.py` ile uçtan uca karşılaştırılabilir.
 4. Sunum hazırlığı.
