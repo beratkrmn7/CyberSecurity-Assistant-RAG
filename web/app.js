@@ -12,10 +12,28 @@
 
 const $ = (id) => document.getElementById(id);
 
-// Boş durum düğümünü daha ilk çizimden önce sakla: renderThread() transcript'i
-// tamamen boşalttığı için sonradan DOM'dan okumaya çalışmak null döndürürdü.
-const EMPTY_STATE = document.getElementById("emptyState").cloneNode(true);
-EMPTY_STATE.removeAttribute("id");
+/* localStorage her ortamda kullanılamayabilir (gizli sekme, kapalı depolama).
+ * Tercih kaybolabilir ama arayüz çalışmaya devam etmeli. */
+const store = {
+  get(key, fallback = null) {
+    try {
+      const value = localStorage.getItem(key);
+      return value === null ? fallback : value;
+    } catch {
+      return fallback;
+    }
+  },
+  set(key, value) {
+    try {
+      localStorage.setItem(key, value);
+    } catch {
+      /* yok sayılır */
+    }
+  },
+};
+
+const THEME_KEY = "ui.theme";
+const DIAG_KEY = "ui.diagnostics";
 
 const state = {
   sessionId: (crypto.randomUUID ? crypto.randomUUID() : String(Date.now())),
@@ -30,6 +48,10 @@ const state = {
   // çizimi veya son olayları, o sırada başlamış YENİ bir mesajı değiştirmemeli;
   // her geri çağırma kendi numarasını doğrular.
   requestSeq: 0,
+  // Görünüm tercihleri. Tanılama varsayılan olarak KAPALI: süre ölçümleri
+  // geliştirme için değerli ama normal kullanımda sohbeti boğuyordu.
+  themePref: "system",     // "light" | "dark" | "system"
+  diagnostics: false,
 };
 
 /* Sunucunun bildirdiği aşamalar. Eskiden arayüz 8 saniye sonra körlemesine
@@ -41,6 +63,13 @@ const PHASE_TEXT = {
   queued: "Üretim sırası bekleniyor…",
   generating: "Cevap üretiliyor…",
 };
+
+const EXAMPLES = [
+  "Apache'yi etkileyen kritik zafiyetler neler?",
+  "Lazarus Group hangi MITRE ATT&CK tekniklerini kullanıyor?",
+  "Bilinen şekilde istismar edilen Windows zafiyetleri hangileri?",
+  "Fidye yazılımı saldırılarında kullanılan CVE'ler hangileri?",
+];
 
 /* ── Metin biçimlendirme ──────────────────────────────────── */
 
@@ -92,10 +121,100 @@ const SHIELD_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" s
   <path d="M12 2.5 4.5 5.8v5.7c0 4.6 3.1 8.9 7.5 10 4.4-1.1 7.5-5.4 7.5-10V5.8L12 2.5Z"/>
   <path d="m8.8 11.9 2.3 2.3 4.3-4.5"/></svg>`;
 
+const TICK_SVG = `<svg class="tick" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+  stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <path d="m5 12.5 5 5 9-11"/></svg>`;
+
+const BOX_TICK_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"
+  stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <path d="m5 12.5 5 5 9-11"/></svg>`;
+
+const SPARK_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"
+  stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <path d="M12 3.5 13.7 9l5.5 1.7-5.5 1.7L12 18l-1.7-5.6L4.8 10.7 10.3 9 12 3.5Z"/></svg>`;
+
 /** Skoru çubuk genişliğine çevirir. Skorlar pratikte 0.2-0.65 aralığında
  *  kaldığı için 0-1 yerine 0-0.8'e ölçekliyoruz; yoksa tüm çubuklar kısa
  *  görünüp aralarındaki farkı okunmaz hale getiriyor. */
 const scorePct = (score) => Math.max(2, Math.min(100, (score / 0.8) * 100));
+
+/* ── Tema ─────────────────────────────────────────────────── */
+
+const systemPrefersLight = () =>
+  Boolean(window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches);
+
+/** Tercihi gerçek temaya çevirir ("system" işletim sistemine sorar). */
+function effectiveTheme(pref) {
+  if (pref === "light" || pref === "dark") return pref;
+  return systemPrefersLight() ? "light" : "dark";
+}
+
+/** Temayı uygular ve denetimleri durumla eşitler.
+ *
+ *  `data-theme` kök öğede duruyor, CSS'in tamamı oradan besleniyor. Sayfa
+ *  açılışındaki ilk atama `index.html` içindeki satır içi betikte yapılır ki
+ *  stil dosyası inerken bir kare boyunca yanlış tema görünmesin. */
+function applyTheme(pref, { persist = true } = {}) {
+  state.themePref = pref;
+  const theme = effectiveTheme(pref);
+  document.documentElement.setAttribute("data-theme", theme);
+  if (persist) store.set(THEME_KEY, pref);
+
+  document.querySelectorAll("#themeSwitch .seg").forEach((btn) => {
+    btn.setAttribute("aria-checked", String(btn.dataset.themeValue === pref));
+  });
+
+  const quick = $("themeQuick");
+  if (quick) {
+    const next = theme === "dark" ? "Açık" : "Koyu";
+    quick.setAttribute("aria-label", `${next} temaya geç`);
+    quick.title = `${next} temaya geç`;
+  }
+}
+
+function initTheme() {
+  const saved = store.get(THEME_KEY, "system");
+  applyTheme(["light", "dark", "system"].includes(saved) ? saved : "system",
+             { persist: false });
+
+  // "Sistem" seçiliyken işletim sistemi teması değişirse anında takip edilir.
+  if (window.matchMedia) {
+    const query = window.matchMedia("(prefers-color-scheme: light)");
+    const onChange = () => {
+      if (state.themePref === "system") applyTheme("system", { persist: false });
+    };
+    if (query.addEventListener) query.addEventListener("change", onChange);
+    else if (query.addListener) query.addListener(onChange);
+  }
+
+  document.querySelectorAll("#themeSwitch .seg").forEach((btn) => {
+    btn.addEventListener("click", () => applyTheme(btn.dataset.themeValue));
+  });
+
+  // Başlıktaki hızlı düğme iki tema arasında gider gelir; "sistem" seçiliyken
+  // o an görünenin tersine geçer.
+  $("themeQuick").addEventListener("click", () => {
+    applyTheme(effectiveTheme(state.themePref) === "dark" ? "light" : "dark");
+  });
+}
+
+/* ── Tanılama modu ────────────────────────────────────────── */
+
+/** Tanılama yalnızca **gösterimi** değiştirir: sunucudan gelen hiçbir değer
+ *  yeniden hesaplanmaz, yalnızca gizlenir ya da gösterilir. */
+function applyDiagnostics(on, { persist = true } = {}) {
+  state.diagnostics = on;
+  $("diagMode").checked = on;
+  if (persist) store.set(DIAG_KEY, on ? "1" : "0");
+  renderPills();
+  renderModelInfo();
+  renderThread();
+}
+
+function initDiagnostics() {
+  applyDiagnostics(store.get(DIAG_KEY, "0") === "1", { persist: false });
+  $("diagMode").addEventListener("change", (e) => applyDiagnostics(e.target.checked));
+}
 
 /* ── Kaynak kartı ─────────────────────────────────────────── */
 
@@ -163,7 +282,10 @@ const secs = (ms) => (ms == null ? null : (ms / 1000).toFixed(1) + " sn");
  *  `paintMs` istemci tarafında ölçülür: ilk token'ın SSE olayı olarak
  *  alınmasıyla ekrana çizilmesi arasındaki süre. Ayrı gösteriliyor ki
  *  "yavaşlık arayüzden mi geliyor" sorusu tahminle değil ölçümle
- *  cevaplanabilsin. */
+ *  cevaplanabilsin.
+ *
+ *  Yalnızca tanılama modunda çağrılır. Değerler burada hesaplanmıyor,
+ *  sunucudan geldiği gibi yazılıyor. */
 function metricsEl(m) {
   const bits = [];
   if (m.model_was_loaded_for_request) bits.push(`model yükleme ${secs(m.model_load_ms)}`);
@@ -211,13 +333,38 @@ function botShell() {
   return { el, body, answer };
 }
 
+/** Örnek soru kartı. Tıklanınca soruyu mevcut sohbet akışıyla gönderir. */
+function exampleCard(text) {
+  const b = document.createElement("button");
+  b.type = "button";
+  b.className = "example";
+  b.innerHTML = SPARK_SVG;
+  b.append(document.createTextNode(text));
+  b.addEventListener("click", () => {
+    if (state.busy) return;
+    closeSidebar();
+    hideExamplePopover();
+    ask(text);
+  });
+  return b;
+}
+
+/** Boş durum ekranı: yalnızca hiç mesaj yokken gösterilir. Örnek sorular
+ *  kenar çubuğundan buraya taşındı, kalıcı yer kaplamıyorlar. */
+function emptyStateEl() {
+  const node = $("emptyTpl").content.firstElementChild.cloneNode(true);
+  const grid = node.querySelector("#exampleGrid");
+  EXAMPLES.forEach((text) => grid.append(exampleCard(text)));
+  return node;
+}
+
 /** Sohbeti sıfırdan çizer (geçmiş + kaynaklar birlikte). */
 function renderThread() {
   const box = $("transcript");
   box.innerHTML = "";
 
   if (!state.messages.length) {
-    box.append(EMPTY_STATE.cloneNode(true));
+    box.append(emptyStateEl());
     return;
   }
 
@@ -234,7 +381,7 @@ function renderThread() {
     if (m.failed) answer.classList.add("failed");
     answer.innerHTML = m.failed ? m.content : renderMd(m.content);
     if (m.sources && m.sources.length) body.append(sourcesEl(m.sources));
-    if (m.metrics) body.append(metricsEl(m.metrics));
+    if (m.metrics && state.diagnostics) body.append(metricsEl(m.metrics));
     thread.append(el);
   }
 
@@ -280,7 +427,7 @@ async function ask(question) {
   state.messages.push({ role: "user", content: question });
   renderThread();
 
-  // Retrieval tanılama modu: LLM hiç çağrılmaz.
+  // Yalnızca retrieval modu: LLM hiç çağrılmaz.
   if ($("scoreMode").checked) return runScoreProbe(question);
 
   const thread = $("transcript").querySelector(".thread");
@@ -368,7 +515,7 @@ async function ask(question) {
         if (mySeq !== state.requestSeq) continue;
 
         if (ev.type === "start") {
-          // Sunucu durumunu bu istekten öğrendik; kenar çubuğu da tazelensin.
+          // Sunucu durumunu bu istekten öğrendik; rozetler de tazelensin.
           if (state.runtime) state.runtime.model_state = ev.model_state;
           renderPills();
         } else if (ev.type === "status") {
@@ -436,7 +583,7 @@ async function ask(question) {
   loadRuntime();
 }
 
-/* ── Tanılama modu ────────────────────────────────────────── */
+/* ── Yalnızca retrieval ───────────────────────────────────── */
 
 async function runScoreProbe(question) {
   const thread = $("transcript").querySelector(".thread");
@@ -485,33 +632,82 @@ async function runScoreProbe(question) {
   }
 }
 
-/* ── Kenar çubuğu ─────────────────────────────────────────── */
+/* ── Filtreler ────────────────────────────────────────────── */
 
-function chip(label, set, className = "") {
+/** Severity çipi. Seçili durum renge ek olarak onay işaretiyle de anlatılır. */
+function severityChip(label) {
   const b = document.createElement("button");
   b.type = "button";
-  b.className = `chip ${className}`;
+  b.className = `chip sev-${label}`;
   b.setAttribute("aria-pressed", "false");
-  b.innerHTML = `<span class="dot"></span><span></span>`;
-  b.lastElementChild.textContent = label;
+  b.innerHTML = `${TICK_SVG}<span class="dot"></span><span class="name"></span>`;
+  b.querySelector(".name").textContent = label;
 
   b.addEventListener("click", () => {
-    const on = set.has(label);
-    on ? set.delete(label) : set.add(label);
+    const on = state.severities.has(label);
+    on ? state.severities.delete(label) : state.severities.add(label);
     b.setAttribute("aria-pressed", String(!on));
     syncFilters();
   });
   return b;
 }
 
+/** Kaynak seçeneği. Uzun dosya adları kırpılmaz, sarılır. */
+function sourceOption(label) {
+  const b = document.createElement("button");
+  b.type = "button";
+  b.className = "src-option";
+  b.setAttribute("aria-pressed", "false");
+  b.innerHTML = `<span class="box">${BOX_TICK_SVG}</span><span class="name"></span>`;
+  b.querySelector(".name").textContent = label;
+  b.title = label;
+
+  b.addEventListener("click", () => {
+    const on = state.sources.has(label);
+    on ? state.sources.delete(label) : state.sources.add(label);
+    b.setAttribute("aria-pressed", String(!on));
+    syncFilters();
+  });
+  return b;
+}
+
+/** Kaynak seçeneklerinin görsel durumunu `state.sources` ile eşitler. */
+function syncSourceOptions() {
+  $("sourceChips").querySelectorAll(".src-option").forEach((btn) => {
+    const name = btn.querySelector(".name").textContent;
+    btn.setAttribute("aria-pressed", String(state.sources.has(name)));
+  });
+}
+
+/** Kaynak listesi kapalıyken ne seçili olduğunu tek satırda anlatır. */
+function renderSourceSummary() {
+  const total = state.meta ? state.meta.sources.length : 0;
+  const picked = state.sources.size;
+  $("sourceSummary").textContent = picked
+    ? `${picked} kaynak seçili`
+    : (total ? `Tüm kaynaklar · ${total} mevcut` : "Kaynak yok");
+}
+
 function syncFilters() {
   const any = state.severities.size || state.sources.size;
   $("clearFilters").hidden = !any;
   $("severityNote").hidden = !state.severities.size;
+  renderSourceSummary();
   renderPills();
 }
 
-/** Çalışma zamanı durumunu okunur bir rozete çevirir. */
+function toggleSourcePanel(force) {
+  const btn = $("sourceToggle");
+  const panel = $("sourcePanel");
+  const open = force === undefined ? btn.getAttribute("aria-expanded") !== "true" : force;
+  btn.setAttribute("aria-expanded", String(open));
+  panel.hidden = !open;
+}
+
+/* ── Durum rozetleri ──────────────────────────────────────── */
+
+/** Çalışma zamanı durumunu okunur bir rozete çevirir.
+ *  Model durumu tanılama modundan bağımsız olarak her zaman görünür. */
 function runtimePill(rt) {
   if (!rt) return "";
   const label = {
@@ -521,13 +717,22 @@ function runtimePill(rt) {
     error: "model hatası",
   }[rt.model_state] || rt.model_state;
 
-  const cls = rt.model_state === "ready" ? "" : " warn";
+  let cls = "";
+  if (rt.model_state === "error") cls = " bad";
+  else if (rt.model_state === "loading") cls = " warn loading";
+  else if (rt.model_state !== "ready") cls = " warn";
+
   const queue = rt.queued_requests
     ? ` <b>${rt.queued_requests} sırada</b>`
     : (rt.generation_busy ? " <b>üretiyor</b>" : "");
   return `<span class="pill${cls}"><span class="dot"></span>${label}${queue}</span>`;
 }
 
+/** Başlık rozetleri.
+ *
+ *  Normal modda yalnızca chunk sayısı, kaynak sayısı ve model durumu görünür.
+ *  Eşik, top-k ve süreç kimliği teknik değerler: erişim kaybolmasın diye
+ *  kaldırılmadılar, tanılama moduna taşındılar. */
 function renderPills() {
   const m = state.meta;
   if (!m) return;
@@ -535,21 +740,46 @@ function renderPills() {
   const pills = [
     `<span class="pill"><span class="dot"></span>${m.chunks} chunk
        <b>${m.sources.length} kaynak</b></span>`,
-    `<span class="pill">eşik <b>${m.min_score.toFixed(2)}</b></span>`,
-    `<span class="pill">top-k <b>${m.top_k}</b></span>`,
   ];
 
   const rt = runtimePill(state.runtime);
   if (rt) pills.push(rt);
 
+  if (state.diagnostics) {
+    pills.push(`<span class="pill mono">eşik <b>${m.min_score.toFixed(2)}</b></span>`);
+    pills.push(`<span class="pill mono">top-k <b>${m.top_k}</b></span>`);
+    if (state.runtime) {
+      pills.push(`<span class="pill mono">pid <b>${state.runtime.process_id}</b></span>`);
+    }
+  }
+
   const active = state.severities.size + state.sources.size;
-  if (active) pills.push(`<span class="pill warn"><span class="dot"></span>${active} filtre etkin</span>`);
+  if (active) {
+    pills.push(`<span class="pill warn"><span class="dot"></span>${active} filtre etkin</span>`);
+  }
   if (!m.chunks) {
     pills.push(`<span class="pill warn"><span class="dot"></span>veritabanı boş —
       <b>python scripts/ingest_data.py</b></span>`);
   }
   $("statusPills").innerHTML = pills.join("");
 }
+
+/** Kenar çubuğu altındaki model künyesi. Süreç kimliği tanılamaya bağlı. */
+function renderModelInfo() {
+  const info = $("modelInfo");
+  if (!info || !state.meta) return;
+
+  const rows = [
+    `<span>chat · ${escapeHtml(state.meta.chat_model)}</span>`,
+    `<span>embed · ${escapeHtml(state.meta.embed_model)}</span>`,
+  ];
+  if (state.diagnostics && state.runtime) {
+    rows.push(`<span>sunucu · pid ${state.runtime.process_id}</span>`);
+  }
+  info.innerHTML = rows.join("");
+}
+
+/* ── Sunucu durumu ────────────────────────────────────────── */
 
 /** Çalışma zamanı durumunu okur. Bu uç nokta model **yüklemez**, bu yüzden
  *  sayfa açılışını geciktirmeden yoklanabilir. Yükleme sürüyorsa hazır olana
@@ -566,14 +796,7 @@ async function loadRuntime() {
   }
   state.runtime = rt;
   renderPills();
-
-  const info = $("modelInfo");
-  if (info && state.meta) {
-    info.innerHTML =
-      `<span>chat · ${escapeHtml(state.meta.chat_model)}</span>
-       <span>embed · ${escapeHtml(state.meta.embed_model)}</span>
-       <span>sunucu · pid ${rt.process_id}</span>`;
-  }
+  renderModelInfo();
 
   clearTimeout(runtimePollTimer);
   if (rt.model_state === "loading" || rt.model_state === "not_loaded") {
@@ -594,7 +817,7 @@ async function loadMeta() {
   const sevBox = $("severityChips");
   sevBox.innerHTML = "";
   if (m.severities.length) {
-    m.severities.forEach((s) => sevBox.append(chip(s, state.severities, `sev-${s}`)));
+    m.severities.forEach((s) => sevBox.append(severityChip(s)));
   } else {
     sevBox.innerHTML = `<span class="chips-empty">severity bilgisi yok</span>`;
   }
@@ -602,16 +825,15 @@ async function loadMeta() {
   const srcBox = $("sourceChips");
   srcBox.innerHTML = "";
   if (m.sources.length) {
-    m.sources.forEach((s) => srcBox.append(chip(s, state.sources)));
+    m.sources.forEach((s) => srcBox.append(sourceOption(s)));
   } else {
     srcBox.innerHTML = `<span class="chips-empty">kaynak yok</span>`;
   }
+  syncSourceOptions();
 
-  $("modelInfo").innerHTML =
-    `<span>chat · ${escapeHtml(m.chat_model)}</span>
-     <span>embed · ${escapeHtml(m.embed_model)}</span>`;
-
+  renderSourceSummary();
   renderPills();
+  renderModelInfo();
   loadRuntime();
 }
 
@@ -650,14 +872,62 @@ async function uploadPdf(file) {
   }
 }
 
-/* ── Bağlantılar ──────────────────────────────────────────── */
+/* ── Kenar çubuğu (dar ekran çekmecesi) ───────────────────── */
 
-const EXAMPLES = [
-  "Apache'yi etkileyen kritik zafiyetler neler?",
-  "Lazarus grubu hangi teknikleri kullanıyor?",
-  "Kritik seviyeli Windows zafiyetleri neler?",
-  "Fidye yazılımı saldırılarında kullanılan CVE'ler?",
-];
+function openSidebar() {
+  $("sidebar").classList.add("open");
+  $("scrim").hidden = false;
+  $("menuBtn").setAttribute("aria-expanded", "true");
+  $("closeSidebarBtn").focus();
+}
+
+function closeSidebar() {
+  const sidebar = $("sidebar");
+  if (!sidebar.classList.contains("open")) return;
+  sidebar.classList.remove("open");
+  $("scrim").hidden = true;
+  $("menuBtn").setAttribute("aria-expanded", "false");
+  $("menuBtn").focus();
+}
+
+/* ── Örnek soru açılır kutusu ─────────────────────────────── */
+
+function hideExamplePopover() {
+  $("examplePop").hidden = true;
+  $("showExamples").setAttribute("aria-expanded", "false");
+}
+
+function toggleExamplePopover() {
+  const pop = $("examplePop");
+  const open = pop.hidden;
+  pop.hidden = !open;
+  $("showExamples").setAttribute("aria-expanded", String(open));
+  if (open) {
+    closeSidebar();
+    pop.querySelector(".example").focus();
+  }
+}
+
+/** Giriş alanının üstündeki örnek soru kutusunu bir kez kurar. Sohbet
+ *  başladıktan sonra örneklere dönmenin yolu bu; kenar çubuğu kalabalığı
+ *  geri gelmiyor. */
+function buildExamplePopover() {
+  const pop = document.createElement("div");
+  pop.className = "example-pop";
+  pop.id = "examplePop";
+  pop.hidden = true;
+
+  const grid = document.createElement("div");
+  grid.className = "example-grid";
+  EXAMPLES.forEach((text) => grid.append(exampleCard(text)));
+
+  pop.append(grid);
+  $("composer").before(pop);
+  $("showExamples").setAttribute("aria-expanded", "false");
+  $("showExamples").setAttribute("aria-controls", "examplePop");
+}
+
+/* ── Giriş alanı ──────────────────────────────────────────── */
 
 function autosize(ta) {
   ta.style.height = "auto";
@@ -670,26 +940,11 @@ function submit() {
   if (!q || state.busy) return;
   ta.value = "";
   autosize(ta);
+  hideExamplePopover();
   ask(q);
 }
 
-function init() {
-  // Örnek sorular
-  const box = $("examples");
-  EXAMPLES.forEach((text) => {
-    const b = document.createElement("button");
-    b.type = "button";
-    b.className = "example";
-    b.textContent = text;
-    b.addEventListener("click", () => {
-      if (state.busy) return;
-      closeSidebar();
-      ask(text);
-    });
-    box.append(b);
-  });
-
-  // Giriş alanı
+function initComposer() {
   const ta = $("input");
   ta.addEventListener("input", () => autosize(ta));
   ta.addEventListener("keydown", (e) => {
@@ -706,7 +961,11 @@ function init() {
     else submit();
   });
 
-  // Yükleme: tıklama + sürükle bırak
+  autosize(ta);
+  ta.focus();
+}
+
+function initUpload() {
   $("fileInput").addEventListener("change", (e) => {
     uploadPdf(e.target.files[0]);
     e.target.value = "";
@@ -726,37 +985,64 @@ function init() {
     })
   );
   dz.addEventListener("drop", (e) => uploadPdf(e.dataTransfer.files[0]));
+}
 
-  // Filtreleri temizle
+function initFilters() {
+  $("sourceToggle").addEventListener("click", () => toggleSourcePanel());
+
+  $("selectAllSources").addEventListener("click", () => {
+    if (!state.meta) return;
+    state.meta.sources.forEach((s) => state.sources.add(s));
+    syncSourceOptions();
+    syncFilters();
+  });
+
+  $("clearSources").addEventListener("click", () => {
+    state.sources.clear();
+    syncSourceOptions();
+    syncFilters();
+  });
+
   $("clearFilters").addEventListener("click", () => {
     state.severities.clear();
     state.sources.clear();
     document.querySelectorAll(".chip").forEach((c) => c.setAttribute("aria-pressed", "false"));
+    syncSourceOptions();
     syncFilters();
   });
+}
 
-  // Sohbeti temizle
+function initShell() {
   $("clearChat").addEventListener("click", () => {
     if (state.busy) return;
     state.messages = [];
+    hideExamplePopover();
+    closeSidebar();
     renderThread();
   });
 
-  // Dar ekranda kenar çubuğu
-  $("menuBtn").addEventListener("click", () => {
-    $("sidebar").classList.add("open");
-    $("scrim").hidden = false;
-  });
+  $("menuBtn").addEventListener("click", openSidebar);
+  $("closeSidebarBtn").addEventListener("click", closeSidebar);
   $("scrim").addEventListener("click", closeSidebar);
 
-  loadMeta();
-  autosize(ta);
-  ta.focus();
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    if ($("sidebar").classList.contains("open")) closeSidebar();
+    else if (!$("examplePop").hidden) hideExamplePopover();
+  });
+
+  $("showExamples").addEventListener("click", toggleExamplePopover);
 }
 
-function closeSidebar() {
-  $("sidebar").classList.remove("open");
-  $("scrim").hidden = true;
+function init() {
+  initTheme();
+  buildExamplePopover();
+  initDiagnostics();      // ilk renderThread() çağrısını da yapar
+  initComposer();
+  initUpload();
+  initFilters();
+  initShell();
+  loadMeta();
 }
 
 init();

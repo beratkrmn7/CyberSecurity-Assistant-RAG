@@ -556,13 +556,105 @@ biçimi elle çözülüyor.
 kilitler, tek bir soru tüm sunucuyu dondururdu. Uç noktalar bilinçli olarak `def`
 tanımlandı; FastAPI bunları thread havuzunda çalıştırır.
 
-**Tanılama modu.** Kenar çubuğundaki "Yalnızca retrieval" anahtarı `/api/score` uç
-noktasını çağırır: LLM hiç çalıştırılmadan, sorgunun her chunk'a benzerlik skoru ve
-eşiği geçip geçmediği gösterilir (<1 sn). CLI'daki `/skor` komutunun karşılığıdır ve
-eşiğin nasıl çalıştığını demo sırasında göstermek için kullanışlıdır.
+**Yalnızca retrieval.** Ayarlardaki bu anahtar `/api/score` uç noktasını çağırır: LLM
+hiç çalıştırılmadan, sorgunun her chunk'a benzerlik skoru ve eşiği geçip geçmediği
+gösterilir (<1 sn). CLI'daki `/skor` komutunun karşılığıdır ve eşiğin nasıl çalıştığını
+demo sırasında göstermek için kullanışlıdır. **Tanılama modundan bağımsızdır** — biri
+açıkken diğeri kapalı olabilir.
 
 **Eski Streamlit arayüzü** (`app.py`) silinmedi ama artık bakımı yapılmıyor ve
 `requirements.txt` içinde `streamlit` yok. Çalıştırmak istersen ayrıca kurman gerekir.
+
+### Tema sistemi
+
+İki tema var ve ikisi de aynı anlamsal değişken kümesini doldurur
+(`--bg-page`, `--bg-sidebar`, `--bg-surface`, `--bg-elevated`, `--text-primary`,
+`--text-secondary`, `--border`, `--accent`, `--accent-hover`, `--success`,
+`--warning`, `--danger`, `--shadow` …). Renkler yalnızca `web/style.css` içindeki iki
+tema bloğunda tanımlıdır; gövdede sabit renk yoktur, dolayısıyla üçüncü bir tema
+eklemek tek bir `[data-theme=...]` bloğu yazmak demek.
+
+| | Koyu | Açık |
+|---|---|---|
+| Zemin | kömür siyahı `#0b0f14` | kırık beyaz `#f6f8fa` |
+| Yüzey | `#141c26` / `#1a2431` | beyaz `#ffffff` |
+| Vurgu | camgöbeği `#2dd4bf` | koyu teal `#0d9488` |
+| Amaç | uzun SOC oturumları | modern ürün arayüzü |
+
+Açık temada vurgu bilinçli olarak koyulaştırıldı: parlak camgöbeği beyaz zeminde
+metin kontrastını taşımıyor.
+
+**Tercih nasıl saklanıyor.** Seçim `localStorage`'da `ui.theme` anahtarında tutulur ve
+üç değer alır: `light`, `dark`, `system`. Sayfa açılışında:
+
+1. Kayıt varsa (`light`/`dark`) o uygulanır.
+2. Kayıt yoksa ya da `system` ise işletim sistemi tercihi
+   (`prefers-color-scheme`) kullanılır ve sistem teması değişirse arayüz **anında**
+   takip eder.
+
+**Yanıp sönme neden yok.** Temayı belirleyen küçük betik `index.html`'in `<head>`
+bölümünde, stil dosyası bağlantısından **önce** satır içi çalışır. Kök öğedeki
+`data-theme` ilk boyamadan önce yerine oturur; yoksa koyu tema seçili bir kullanıcı her
+yenilemede bir kare boyunca açık temayı görürdü. Betiğin harici dosyaya taşınması bu
+garantiyi bozar.
+
+Denetim iki yerde: kenar çubuğu ayarlarındaki üç seçenekli (Açık / Koyu / Sistem)
+segment ve başlıktaki hızlı geçiş düğmesi. İkisi aynı durumu paylaşır.
+
+### Tanılama modu
+
+Süre ölçümleri geliştirme için değerli ama normal kullanımda sohbeti boğuyordu. Artık
+ayrı bir anahtarın arkasında ve **varsayılan olarak kapalı**. Tercih `localStorage`'da
+`ui.diagnostics` anahtarında saklanır.
+
+| | Kapalı (varsayılan) | Açık |
+|---|---|---|
+| Cevap altındaki süre satırı | gizli | retrieval, sıra, ilk token, toplam, çizim, model yükleme |
+| Başlık rozetleri | chunk sayısı, kaynak sayısı, model durumu | + eşik, top-k, pid |
+| Kenar çubuğu künyesi | chat / embed modeli | + sunucu pid |
+
+Değerlerin hiçbiri kaldırılmadı, yalnızca görsel önceliği düştü. Tanılama **yalnızca
+gösterimi** değiştirir: sunucudan gelen ölçümler tarayıcıda yeniden hesaplanmaz, olduğu
+gibi yazılır. Model durumu (yükleniyor / hazır / hata) tanılamadan bağımsız olarak her
+zaman görünür.
+
+### Kaynak filtresi
+
+Bilgi tabanı 18 kaynak taşıyor; hepsini kalıcı olarak listelemek kenar çubuğunun
+yarısını yiyordu. Liste artık kapalı bir panelin arkasında ve üstünde tek satırlık bir
+özet var:
+
+- seçim yokken **"Tüm kaynaklar · 18 mevcut"**,
+- seçim varken **"3 kaynak seçili"**.
+
+Panel açıldığında **Tümünü seç** / **Seçimi temizle** eylemleri ve kaydırılabilir liste
+gelir. Uzun rapor adları kırpılmaz, satır sarılır — hangi raporun seçildiği
+okunamıyorsa filtre işe yaramaz. Seçili durum yalnızca renkle değil onay kutusu
+işaretiyle de anlatılır. Gönderilen istek gövdesi değişmedi: seçilenler yine
+`sources` alanında, severity'ler `severities` alanında gider.
+
+Severity filtreleri (CRITICAL / HIGH / MEDIUM) kenar çubuğunda doğrudan görünmeye
+devam ediyor: üç tane, kalabalık yapmıyorlar.
+
+### Örnek sorular ve boş durum
+
+Örnek sorular kenar çubuğundan çıkarıldı. Sohbet boşken ana alanda dört kartlık bir
+karşılama ekranı olarak görünürler; ilk soru gönderilir gönderilmez kaybolur ve yerini
+mesaj geçmişi alır. Sohbet başladıktan sonra örneklere dönmek için ayarlardaki
+"Örnek soruları göster" giriş alanının üstünde geçici bir kutu açar — kenar çubuğuna
+kalıcı liste geri gelmez.
+
+### Duyarlı düzen
+
+| Genişlik | Davranış |
+|---|---|
+| > 1080 px | 272 px kenar çubuğu, geniş sohbet alanı |
+| 861–1080 px | kenar çubuğu 256 px'e iner |
+| ≤ 860 px | kenar çubuğu çekmeceye dönüşür: menü düğmesi açar, perdeye tıklamak ve <kbd>Esc</kbd> kapatır, odak menü düğmesine geri döner |
+| ≤ 560 px | örnek kartlar ve kaynak satırları tek sütuna iner |
+
+Yatay sayfa kaydırması hiçbir genişlikte oluşmaz. Animasyonlar küçük tutuldu ve
+`prefers-reduced-motion` açıkken tamamı devre dışı kalır.
 
 ## Değerlendirme
 
