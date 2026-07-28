@@ -113,7 +113,14 @@ STOPWORDS = {
     "nasilsin", "selam", "merhaba", "gunaydin",
     "tamam", "olur", "evet", "hayir", "test", "deneme",
     "devam", "et", "ediyor", "peki", "hadi", "haydi",
-    "ne", "var", "yok", "kim", "hangi", "neden", "nasil",
+    "ne", "var", "yok", "kim", "hangi", "hangisi", "neden", "nasil",
+    # Üstünlük belirteci ve genel sıfat: konu taşımıyorlar ("en iyi güvenlik
+    # uygulamaları" sorusunun konusu "güvenlik uygulamaları"). "en" özellikle
+    # zararlıydı: iki harfli olduğu için uzunluk filtresini geçiyor ve
+    # korpusta adres içindeki dil kodu olarak 174 chunk'ta bulunuyor, yani
+    # "en iyi futbol takımı hangisi" gibi tamamen alakasız bir sorguya
+    # sözcüksel skor üretiyordu.
+    "en", "iyi",
     "bu", "su", "o", "bunu", "sunu", "onu", "bunlar", "bunlari",
     "ve", "veya", "ile", "icin", "gibi", "daha", "cok",
     "mi", "mu", "de", "da", "ki",

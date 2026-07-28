@@ -36,6 +36,23 @@ def test_konu_belirten_sorgularda_icerik_kelimesi_kalir(query):
     assert content_words(query)
 
 
+@pytest.mark.parametrize(
+    "query,expected",
+    [
+        ("en iyi güvenlik uygulamaları", ["guvenlik", "uygulamalari"]),
+        ("en iyi futbol takımı hangisi", ["futbol", "takimi"]),
+    ],
+)
+def test_ustunluk_belirteci_ve_soru_eki_icerik_sayilmaz(query, expected):
+    """"en"/"iyi"/"hangisi" konu taşımaz; sorunun konusu geriye kalanıdır.
+
+    "en" iki harfli olduğu için uzunluk filtresini geçiyordu ve korpusta adres
+    içindeki dil kodu ("/en/") olarak 174 chunk'ta bulunuyor: alakasız bir
+    sorgu sözcüksel skor kazanıyordu.
+    """
+    assert content_words(query) == expected
+
+
 def test_icerik_kelimeleri_turkce_karakterden_bagimsiz():
     """Kullanıcılar 'açıkları' yerine 'aciklari' da yazıyor; ikisi eşit olmalı."""
     assert content_words("güvenlik açıkları") == content_words("guvenlik aciklari")
