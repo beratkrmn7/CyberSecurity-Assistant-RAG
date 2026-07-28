@@ -61,6 +61,23 @@ DEFAULT_BATCH_SIZE = 16
 DEFAULT_MAX_CHUNKS_PER_PDF = 90
 
 
+# Tek bir metin için kaç kez denenecek. Ölçümde Foundry Local uzun metinlerde
+# isteği "Operation was cancelled" ile iptal ediyor ve **aynı metin** sonraki
+# denemede başarılı oluyor (6122 karakter: 132 sn iptal, 134 sn iptal, 94 sn
+# tamam). Geçici bir arıza için 45 dakikalık ingest'i çöpe atmanın anlamı yok.
+DEFAULT_EMBED_ATTEMPTS = 3
+# Arıza bir zaman aşımı, hız sınırı değil; uzun beklemenin faydası yok.
+DEFAULT_RETRY_DELAY = 0.5
+
+
+class DryRunViolation(RuntimeError):
+    """`--dry-run` sırasında vektör istendi.
+
+    Ayrı bir tip: bu bir **program hatası**, geçici bir servis arızası değil.
+    Yeniden denenmemeli, yutulmamalı — doğrudan yukarı çıkmalı.
+    """
+
+
 # ── Embedding ────────────────────────────────────────────────────
 class Embedder:
     """Embedding istemcisini toplu çağrı yapabilen bir arayüze sarar.
@@ -68,14 +85,31 @@ class Embedder:
     Foundry SDK'sında `generate_embeddings(list)` var; olmayan ya da başarısız
     olan kurulumlarda tek tek çağrıya düşülür. Sonuçlar `index` alanına göre
     sıralanıyor: sıra bozulursa vektörler yanlış chunk'lara yazılırdı.
+
+    Tek tek çağrı yolunda **hata toleransı var**: her metin en fazla `attempts`
+    kez denenir, hepsi başarısız olursa o chunk atlanır ve `failures` listesine
+    yazılır. Eski sürümde bu yolda hiç hata yakalama yoktu; tek bir geçici SDK
+    iptali bütün kurulumu düşürüyordu. Atlanan chunk **sessizce** kaybolmuyor:
+    özet raporunda sayısıyla listeleniyor ve çıkış kodunu sıfırdan farklı yapıyor.
     """
 
-    def __init__(self, client, batch_size=DEFAULT_BATCH_SIZE):
+    def __init__(
+        self,
+        client,
+        batch_size=DEFAULT_BATCH_SIZE,
+        attempts=DEFAULT_EMBED_ATTEMPTS,
+        retry_delay=DEFAULT_RETRY_DELAY,
+    ):
         self.client = client
         self.batch_size = max(1, batch_size)
+        self.attempts = max(1, attempts)
+        self.retry_delay = retry_delay
+        self.failures = []
+        self.last_error = None
         self._batch_supported = hasattr(client, "generate_embeddings")
 
     def embed_many(self, texts):
+        """Metinleri vektörler. Vektörlenemeyen metnin yerinde `None` durur."""
         out = []
         for i in range(0, len(texts), self.batch_size):
             out.extend(self._embed_batch(texts[i : i + self.batch_size]))
@@ -85,6 +119,8 @@ class Embedder:
         if self._batch_supported:
             try:
                 response = self.client.generate_embeddings(list(texts))
+            except DryRunViolation:
+                raise
             except Exception as e:  # noqa: BLE001 - SDK istisna tipi kuruluma bağlı
                 log(f"  toplu embedding başarısız ({type(e).__name__}), teke düşülüyor: {e}")
                 self._batch_supported = False
@@ -95,14 +131,32 @@ class Embedder:
                 log("  toplu embedding eksik sonuç döndürdü, teke düşülüyor.")
                 self._batch_supported = False
 
-        return [self.client.generate_embedding(text).data[0].embedding for text in texts]
+        return [self._embed_one(text) for text in texts]
+
+    def _embed_one(self, text):
+        """Tek metni vektörler; denemeler tükenirse `None` döner ve kaydeder."""
+        for attempt in range(1, self.attempts + 1):
+            try:
+                return self.client.generate_embedding(text).data[0].embedding
+            except DryRunViolation:
+                raise
+            except Exception as e:  # noqa: BLE001 - SDK istisna tipi kuruluma bağlı
+                self.last_error = f"{type(e).__name__}: {e}"
+                log(f"  embedding başarısız (deneme {attempt}/{self.attempts}, "
+                    f"{len(text)} karakter): {self.last_error}")
+                if attempt < self.attempts and self.retry_delay:
+                    time.sleep(self.retry_delay * attempt)
+
+        self.failures.append(text[:120].replace("\n", " "))
+        log(f"  {self.attempts} deneme de başarısız; bu chunk ATLANIYOR.", sys.stderr)
+        return None
 
 
 class NullEmbeddingClient:
     """`--dry-run` için sahte istemci: vektör üretilmemeli, istenirse hata verir."""
 
     def generate_embedding(self, text):
-        raise RuntimeError("--dry-run sırasında embedding üretilmemeli")
+        raise DryRunViolation("--dry-run sırasında embedding üretilmemeli")
 
 
 # ── Veri dosyalarını okuma ───────────────────────────────────────
@@ -160,7 +214,7 @@ def ingest_chunks(conn, embedder, chunks, label, dry_run=False):
     Var olan kimlikler embedding hesaplanmadan **önce** eleniyor; tekrarlanan
     çalıştırmanın maliyetini sıfıra indiren adım bu.
     """
-    stats = {"total": len(chunks), "inserted": 0, "duplicates": 0}
+    stats = {"total": len(chunks), "inserted": 0, "duplicates": 0, "failed": 0}
     if not chunks:
         log(f"{label}: kayıt yok, atlanıyor.")
         return stats
@@ -179,6 +233,11 @@ def ingest_chunks(conn, embedder, chunks, label, dry_run=False):
         vectors = embedder.embed_many([c["text"] for c in batch])
 
         for chunk, vector in zip(batch, vectors):
+            if vector is None:
+                # Embedding üretilemedi; vektörsüz satır aramada ölü ağırlık
+                # olurdu. Sayılıyor ve özet raporunda görünüyor.
+                stats["failed"] += 1
+                continue
             if kb.insert_chunk(
                 conn,
                 chunk["source"],
@@ -215,6 +274,8 @@ def ingest_pdf_file(conn, embedder, path, max_chunks=0, dry_run=False):
         "total": 0,
         "inserted": 0,
         "duplicates": 0,
+        "failed": 0,
+        "removed_stale": 0,
         "document_seen": False,
         "sha256": digest,
     }
@@ -247,6 +308,18 @@ def ingest_pdf_file(conn, embedder, path, max_chunks=0, dry_run=False):
         (kb.pdf_chunk_uid(digest, text), f"chunk_{index}", text)
         for index, text in enumerate(chunks)
     ]
+    # Belge kaydı yokken satır varsa, bu satırlar yarıda kalmış bir ingest'ten
+    # kalmıştır. Parçalama o zamandan beri değiştiyse artık hiçbir güncel
+    # kimlikle eşleşmezler: tekilleştirme onları görmez, kimse silmez ve arama
+    # sonuçlarını eski metinlerle kirletirler. Karşılığı olmayanları atıyoruz.
+    if not dry_run:
+        stats["removed_stale"] = kb.delete_stale_document_chunks(
+            conn, digest, [uid for uid, _, _ in entries]
+        )
+        if stats["removed_stale"]:
+            log(f"{name}: yarım kalmış kurulumdan {stats['removed_stale']} eski satır silindi.")
+            conn.commit()
+
     known = kb.existing_uids(conn, [uid for uid, _, _ in entries])
     pending = [entry for entry in entries if entry[0] not in known]
     stats["duplicates"] = len(entries) - len(pending)
@@ -261,6 +334,9 @@ def ingest_pdf_file(conn, embedder, path, max_chunks=0, dry_run=False):
         vectors = embedder.embed_many([text for _, _, text in batch])
 
         for (uid, source_id, text), vector in zip(batch, vectors):
+            if vector is None:
+                stats["failed"] += 1
+                continue
             if kb.insert_chunk(
                 conn,
                 name,
@@ -279,27 +355,44 @@ def ingest_pdf_file(conn, embedder, path, max_chunks=0, dry_run=False):
 
         conn.commit()
 
-    kb.register_document(conn, digest, name, kb.SOURCE_TYPE_REPORT, stats["inserted"])
+    # Belge kaydına **veritabanındaki gerçek satır sayısı** yazılıyor, bu
+    # çalıştırmada eklenen değil. Yarıda kalmış bir kurulum sürdürüldüğünde
+    # "eklenen" gerçek toplamın altında kalıyor ve bir sonraki çalıştırma
+    # "atlanan chunk" sayısını olduğundan az raporluyordu.
+    kb.register_document(
+        conn, digest, name, kb.SOURCE_TYPE_REPORT, kb.document_chunk_count(conn, digest)
+    )
     conn.commit()
     return stats
+
+
+def _empty_pdf_totals(files=0):
+    return {
+        "total": 0,
+        "inserted": 0,
+        "duplicates": 0,
+        "failed": 0,
+        "removed_stale": 0,
+        "files": files,
+    }
 
 
 def ingest_pdfs(conn, embedder, reports_dir=REPORTS_DIR, max_chunks=0, dry_run=False):
     if not os.path.isdir(reports_dir):
         log(f"'{reports_dir}' klasörü yok, PDF ingest'i atlanıyor.")
-        return {"total": 0, "inserted": 0, "duplicates": 0, "files": 0}
+        return _empty_pdf_totals()
 
     pdf_files = sorted(f for f in os.listdir(reports_dir) if f.lower().endswith(".pdf"))
     if not pdf_files:
         log(f"'{reports_dir}' klasöründe PDF yok.")
-        return {"total": 0, "inserted": 0, "duplicates": 0, "files": 0}
+        return _empty_pdf_totals()
 
-    totals = {"total": 0, "inserted": 0, "duplicates": 0, "files": len(pdf_files)}
+    totals = _empty_pdf_totals(len(pdf_files))
     for pdf_file in pdf_files:
         stats = ingest_pdf_file(
             conn, embedder, os.path.join(reports_dir, pdf_file), max_chunks, dry_run
         )
-        for key in ("total", "inserted", "duplicates"):
+        for key in ("total", "inserted", "duplicates", "failed", "removed_stale"):
             totals[key] += stats[key]
     return totals
 
@@ -393,26 +486,48 @@ def run_ingest(conn, args, embedder):
     return summary
 
 
+def _inserted_total(summary):
+    """Bu çalıştırmada gerçekten eklenen chunk sayısı."""
+    total = sum(stats["inserted"] for stats in summary["sources"].values())
+    if summary.get("pdfs"):
+        total += summary["pdfs"]["inserted"]
+    return total
+
+
 def print_summary(conn, summary, elapsed):
     log("\n" + "=" * 62)
     log("INGEST ÖZETİ")
     log("=" * 62)
 
-    inserted = duplicates = 0
+    inserted = duplicates = failed = 0
     for label, stats in summary["sources"].items():
         log(f"{label:<16} üretilen {stats['total']:>5}  eklenen {stats['inserted']:>5}  "
-            f"tekrar {stats['duplicates']:>5}")
+            f"tekrar {stats['duplicates']:>5}  başarısız {stats.get('failed', 0):>4}")
         inserted += stats["inserted"]
         duplicates += stats["duplicates"]
+        failed += stats.get("failed", 0)
 
     if summary["pdfs"]:
         pdfs = summary["pdfs"]
         log(f"{'PDF raporları':<16} üretilen {pdfs['total']:>5}  eklenen {pdfs['inserted']:>5}  "
-            f"tekrar {pdfs['duplicates']:>5}  ({pdfs['files']} dosya)")
+            f"tekrar {pdfs['duplicates']:>5}  başarısız {pdfs.get('failed', 0):>4}  "
+            f"({pdfs['files']} dosya)")
         inserted += pdfs["inserted"]
         duplicates += pdfs["duplicates"]
+        failed += pdfs.get("failed", 0)
+        if pdfs.get("removed_stale"):
+            log(f"{'':<16} yarım kalmış kurulumdan silinen eski satır: "
+                f"{pdfs['removed_stale']}")
 
-    log(f"\nToplam eklenen: {inserted}, tekrar (atlanan): {duplicates}")
+    log(f"\nToplam eklenen: {inserted}, tekrar (atlanan): {duplicates}, "
+        f"vektörlenemeyen: {failed}")
+
+    # Atlanan chunk sessizce geçilmiyor: bilgi tabanı eksik ve **neyin** eksik
+    # olduğu görünür.
+    if failed:
+        log(f"\nUYARI: {failed} chunk vektörlenemediği için eklenmedi.", sys.stderr)
+        for preview in summary.get("embedding_failures", [])[:10]:
+            log(f"  - {preview}", sys.stderr)
 
     log("\nKaynak sayıları:")
     for source, count in kb.counts_by_source(conn).items():
@@ -464,7 +579,14 @@ def execute(args):
         embedder = Embedder(NullEmbeddingClient(), args.batch_size)
     else:
         log(f"Embedding modeli yükleniyor ({EMBED_MODEL})...")
-        embedder = Embedder(load_embedding_client(), args.batch_size)
+        # Deneme sayısı/bekleme modül düzeyinden *çağrı anında* okunuyor ki
+        # testler beklemeyi sıfırlayabilsin.
+        embedder = Embedder(
+            load_embedding_client(),
+            args.batch_size,
+            attempts=DEFAULT_EMBED_ATTEMPTS,
+            retry_delay=DEFAULT_RETRY_DELAY,
+        )
 
     conn = kb.connect(working_db)
     try:
@@ -477,6 +599,18 @@ def execute(args):
             log(f"Şema göçü: {migration['removed_duplicates']} tekrarlı satır temizlendi")
 
         summary = run_ingest(conn, args, embedder)
+
+        # Tolerans "birkaç chunk atlandı" içindir. Denenen her metin
+        # başarısızsa bu bir servis arızasıdır, kısmi sonuç değil: `--reset`
+        # yolunda çalışan bir bilgi tabanını boş bir dosyayla değiştirmek
+        # yapılabilecek en kötü şey olurdu. Burada hata fırlatmak aşağıdaki
+        # temizliği tetikler ve hedef dosyaya hiç dokunulmaz.
+        if embedder.failures and not _inserted_total(summary):
+            raise RuntimeError(
+                f"hiçbir chunk vektörlenemedi ({len(embedder.failures)} deneme); "
+                f"embedding servisi çalışmıyor — son hata: {embedder.last_error}"
+            )
+
         summary["counts"] = {
             "total": kb.chunk_count(conn),
             "by_source": kb.counts_by_source(conn),
@@ -484,6 +618,7 @@ def execute(args):
             "by_severity": kb.counts_by_severity(conn),
         }
         summary["backup"] = backup_path
+        summary["embedding_failures"] = list(embedder.failures)
         summary["elapsed"] = time.monotonic() - started
         print_summary(conn, summary, summary["elapsed"])
     except BaseException:
@@ -513,8 +648,10 @@ def execute(args):
 
 
 def main(argv=None):
-    execute(build_parser().parse_args(argv))
-    return 0
+    summary = execute(build_parser().parse_args(argv))
+    # Vektörlenemeyen chunk varsa bilgi tabanı eksik kuruldu; çıkış kodu bunu
+    # söylemezse betiği çağıran bir iş akışı eksikliği hiç fark etmez.
+    return 1 if summary.get("embedding_failures") else 0
 
 
 if __name__ == "__main__":

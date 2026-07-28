@@ -310,6 +310,49 @@ def document_row(conn, sha256):
     ).fetchone()
 
 
+def document_chunk_count(conn, sha256):
+    """Belgeye ait, veritabanında **gerçekten duran** chunk sayısı.
+
+    `documents.chunk_count` bundan doldurulur. Tek bir çalıştırmada eklenen
+    sayıyı yazmak, yarıda kalmış bir kurulum sürdürüldüğünde toplamı olduğundan
+    az gösteriyordu.
+    """
+    return conn.execute(
+        "SELECT COUNT(*) FROM chunks WHERE doc_sha256 = ?", (sha256,)
+    ).fetchone()[0]
+
+
+def delete_stale_document_chunks(conn, sha256, keep_uids):
+    """Belgeye ait olup güncel parçalamada karşılığı olmayan satırları siler.
+
+    Yarıda kesilen bir ingest, `documents` kaydı yazılmadan chunk bırakır. Araya
+    bir parçalama değişikliği girerse bu satırların kimliği artık hiçbir güncel
+    chunk'la eşleşmez: tekilleştirme onları görmez, hiçbir adım silmez ve eski
+    metinler arama sonuçlarında durmaya devam eder. Silinen satır sayısını
+    döndürür.
+    """
+    keep = set(keep_uids)
+    stale = [
+        row[0]
+        for row in conn.execute(
+            "SELECT chunk_uid FROM chunks WHERE doc_sha256 = ?", (sha256,)
+        )
+        if row[0] not in keep
+    ]
+    if not stale:
+        return 0
+
+    removed = 0
+    for i in range(0, len(stale), 500):
+        batch = stale[i : i + 500]
+        placeholders = ",".join("?" * len(batch))
+        cursor = conn.execute(
+            f"DELETE FROM chunks WHERE chunk_uid IN ({placeholders})", batch
+        )
+        removed += cursor.rowcount or 0
+    return removed
+
+
 def register_document(conn, sha256, name, source_type, chunk_count):
     conn.execute(
         "INSERT INTO documents (sha256, name, source_type, chunk_count, ingested_at) "

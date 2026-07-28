@@ -218,6 +218,53 @@ python scripts/build_knowledge_base.py --fetch-all --reset
 Not: eski `--per-severity` bayrağı kaldırıldı; yerine severity başına hedef
 alan `--target CRITICAL=300` biçimi geldi.
 
+### ~~S5 — Bilgi tabanı kurulumu PDF'lerde düşüyor~~ ✅ çözüldü (2026-07-28)
+
+**Gözlem:** `--reset` kurulumu iki kez yarıda kaldı. İkincisinde yapısal
+kaynaklar (NVD 1100, KEV 400, ATT&CK 749) bittikten sonra ilk PDF'te
+`FoundryLocalException: Operation was cancelled` ile düştü ve 45 dakikalık iş
+çöpe gitti.
+
+**Kök neden — `smart_chunk_text`:** kelime limitini **tek başına** aşan bir cümle
+hiç bölünmüyordu. CTI raporlarındaki IOC/hash tabloları noktalama içermediği
+için tek bir dev "cümle" olarak çıkıyor; 11 raporun 8'inde 3000 karakteri aşan
+19 chunk vardı, en büyüğü 8415 karakter.
+
+**Neden bu bir zaman aşımına dönüşüyor** — embedding maliyeti uzunlukla doğrusal
+değil:
+
+| Chunk | Süre |
+|---|---|
+| 3062 karakter | 3.0 sn |
+| 5108 karakter | 18.1 sn |
+| 6122 karakter | 40.8 sn (yük altında iptal) |
+
+Aynı 6122 karakterlik metin ölçümde iki kez iptal edildi (132 sn, 134 sn),
+üçüncü denemede başarıyla vektörlendi — yani arıza **geçici**.
+
+**Yapılanlar:**
+
+1. `src/chunking.py`: `MAX_CHUNK_CHARS = 3000` (ölçülen düz bölgenin ucu) ve tek
+   başına sınırı aşan cümleyi kelime pencerelerine bölen `_split_oversized`.
+   Sözcük sınırında kesiliyor: bir hash'i ortadan bölmek onu aranamaz yapardı.
+2. `scripts/ingest_data.py`: tekil embedding yolunda **hiç hata yakalama yoktu**.
+   Artık her metin 3 kez deneniyor; yine olmazsa o chunk atlanıyor, `failures`
+   listesine yazılıyor, özette sayısıyla raporlanıyor ve çıkış kodu 1 oluyor.
+   *Hepsi* başarısızsa bu arıza sayılıp hata fırlatılıyor — yoksa `--reset`
+   çalışan bir bilgi tabanını boş dosyayla değiştirebilirdi.
+3. Yarıda kalan kurulumun bıraktığı satırlar: `documents` kaydı yazılmadan
+   kesilince, araya parçalama değişikliği girerse o satırlar hiçbir güncel
+   kimlikle eşleşmiyor ve kimse silmiyordu. `delete_stale_document_chunks`
+   karşılığı olmayanları atıyor (bu kurulumda 2 satır), geçerli 14 satır
+   yeniden vektörlenmeden korundu.
+4. `documents.chunk_count` artık "bu turda eklenen" değil **veritabanındaki
+   gerçek satır sayısı**; eskisi sürdürülen kurulumdan sonra atlanan chunk
+   sayısını olduğundan az raporluyordu (`src/rag_core.py` yükleme yolunda da).
+
+**Bilinen sınır:** `max_chars`'tan uzun **tek bir sözcük** hâlâ bölünmüyor.
+Uydurma bir yerde kesmektense sınırın aşıldığı görünür kalsın diye böyle;
+ikinci savunma hattı (3 deneme + atla) bunu zaten kurtarıyor.
+
 ### S4 — `app.py` (Streamlit) bakımsız
 
 Silinmedi ama `requirements.txt` içinde `streamlit` yok. Çalıştırmak için ayrıca

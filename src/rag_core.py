@@ -415,7 +415,14 @@ def ingest_single_pdf(pdf_path):
             else:
                 duplicates += 1
 
-        kb.register_document(conn, digest, pdf_file, kb.SOURCE_TYPE_REPORT, added)
+        # Bu çalıştırmada eklenen değil, belgeye ait **gerçek** satır sayısı
+        # yazılıyor: önceki bir yükleme yarıda kaldıysa `added` toplamın altında
+        # kalır ve aynı PDF bir daha yüklendiğinde atlanan chunk sayısı eksik
+        # raporlanırdı.
+        kb.register_document(
+            conn, digest, pdf_file, kb.SOURCE_TYPE_REPORT,
+            kb.document_chunk_count(conn, digest),
+        )
         conn.commit()
     finally:
         conn.close()

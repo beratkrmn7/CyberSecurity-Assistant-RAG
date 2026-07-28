@@ -155,6 +155,12 @@ def main(argv=None):
         log(f"\nIngest başarısız: {type(e).__name__}: {e}", sys.stderr)
         failures.append(f"ingest: {type(e).__name__}: {e}")
         summary = None
+    else:
+        # Vektörlenemeyen chunk'lar kurulumu durdurmuyor ama bilgi tabanı eksik
+        # kalıyor; "başarısız kaynaklar" listesinde görünmesi gerek.
+        skipped = summary.get("embedding_failures") or []
+        if skipped:
+            failures.append(f"embedding: {len(skipped)} chunk vektörlenemedi")
 
     _print_report(downloaded, summary, failures, time.monotonic() - started)
     return 1 if failures else 0

@@ -114,6 +114,78 @@ def test_dry_run_embedder_refuses_to_produce_vectors():
         embedder.embed_many(["metin"])
 
 
+# ── Embedding dayanıklılığı ──────────────────────────────────────
+# Gerçek kurulumda Foundry Local uzun metinlerde isteği "Operation was
+# cancelled" ile iptal etti; tekil çağrı yolunda hata yakalama olmadığı için
+# 45 dakikalık ingest tamamen düştü. Aynı metin sonraki denemede başarılıydı.
+
+class FlakyEmbeddingClient(FakeEmbeddingClient):
+    """İlk `fail_times` tekil çağrıda patlar, sonra düzelir."""
+
+    def __init__(self, fail_times):
+        super().__init__(batch=False)
+        self.fail_times = fail_times
+        self.single_calls = 0
+
+    def generate_embedding(self, text):
+        self.single_calls += 1
+        if self.single_calls <= self.fail_times:
+            raise RuntimeError("Operation was cancelled")
+        return super().generate_embedding(text)
+
+
+class BrokenEmbeddingClient:
+    """Tekil embedding her zaman başarısız — kalıcı arıza."""
+
+    def generate_embedding(self, text):
+        raise RuntimeError("Operation was cancelled")
+
+
+def test_embedder_retries_a_transient_failure():
+    client = FlakyEmbeddingClient(fail_times=2)
+    embedder = ingest_data.Embedder(client, batch_size=4, attempts=3, retry_delay=0)
+
+    vectors = embedder.embed_many(["metin"])
+
+    assert vectors == [[float(len("metin") % 7), 0.5, -0.25]]
+    assert embedder.failures == [], "başarıya ulaşan metin arıza sayılmamalı"
+
+
+def test_embedder_skips_the_chunk_when_every_attempt_fails():
+    embedder = ingest_data.Embedder(
+        BrokenEmbeddingClient(), batch_size=4, attempts=2, retry_delay=0
+    )
+
+    vectors = embedder.embed_many(["bir", "iki"])
+
+    assert vectors == [None, None], "vektörlenemeyen metnin yerinde None durmalı"
+    assert len(embedder.failures) == 2, "atlanan chunk'lar sessizce kaybolmamalı"
+
+
+def test_unembeddable_chunks_are_counted_and_never_inserted(conn):
+    embedder = ingest_data.Embedder(
+        BrokenEmbeddingClient(), batch_size=4, attempts=1, retry_delay=0
+    )
+
+    stats = ingest_data.ingest_chunks(conn, embedder, _chunks(3), "NVD CVE")
+
+    assert stats["inserted"] == 0
+    assert stats["failed"] == 3
+    assert kb.chunk_count(conn) == 0, "vektörsüz satır yazılmamalı"
+
+
+def test_one_bad_chunk_does_not_stop_the_rest(conn):
+    """Tek bir arızalı chunk bütün kurulumu düşürmemeli."""
+    client = FlakyEmbeddingClient(fail_times=2)
+    embedder = ingest_data.Embedder(client, batch_size=2, attempts=2, retry_delay=0)
+
+    stats = ingest_data.ingest_chunks(conn, embedder, _chunks(4), "NVD CVE")
+
+    assert stats["failed"] == 1
+    assert stats["inserted"] == 3
+    assert kb.chunk_count(conn) == 3
+
+
 # ── Yapısal kayıtların idempotentliği ────────────────────────────
 def test_repeated_ingest_does_not_increase_row_count(conn, embedder):
     chunks = _chunks(10)
@@ -182,6 +254,59 @@ def test_pdf_ingest_is_idempotent_via_document_hash(conn, embedder, tmp_path):
         "atlanan chunk sayısı raporlanmalı; '0 tekrar' demek tekilleştirmeyi gizler"
     )
     assert kb.chunk_count(conn) == first["inserted"]
+
+
+def test_document_record_counts_every_row_not_only_the_new_ones(conn, embedder, tmp_path):
+    """Yarıda kalmış bir kurulum sürdürülünce belge kaydı eksik saymamalı.
+
+    Kurulum PDF'in ortasında kesilirse chunk'lar yazılmış ama `documents`
+    kaydı yazılmamış olur. Devam edildiğinde yalnızca *yeni* satırlar eklenir;
+    belge kaydına o sayı yazılırsa bir sonraki çalıştırma "atlanan chunk"
+    sayısını olduğundan az raporlar.
+    """
+    pdf = tmp_path / "rapor.pdf"
+    shutil.copy(FIXTURE_PDF, pdf)
+
+    ingest_data.ingest_pdf_file(conn, embedder, str(pdf))
+    rows = kb.chunk_count(conn)
+    # Yarıda kesilmiş kurulumu taklit et: satırlar dursun, belge kaydı gitsin.
+    conn.execute("DELETE FROM documents")
+    conn.commit()
+
+    resumed = ingest_data.ingest_pdf_file(conn, embedder, str(pdf))
+
+    assert resumed["inserted"] == 0, "var olan satırlar yeniden vektörlenmemeli"
+    assert kb.document_row(conn, resumed["sha256"])[3] == rows
+
+
+def test_stale_rows_from_an_older_chunking_are_removed(conn, embedder, tmp_path):
+    """Parçalama değişmişse eski satırlar ortada kalmamalı.
+
+    Kimlik metnin özetinden türediği için parçalama değişince eski satırlar
+    hiçbir güncel kimlikle eşleşmez: tekilleştirme onları görmez ve silinmezse
+    eski metinler arama sonuçlarında durmaya devam eder.
+    """
+    pdf = tmp_path / "rapor.pdf"
+    shutil.copy(FIXTURE_PDF, pdf)
+    digest = kb.file_sha256(str(pdf))
+
+    kb.insert_chunk(
+        conn, "rapor.pdf", "chunk_0", None, "eski parçalamadan kalan metin", [0.1],
+        f"pdf::{digest}::eskihash", source_type=kb.SOURCE_TYPE_REPORT, doc_sha256=digest,
+    )
+    conn.commit()
+
+    stats = ingest_data.ingest_pdf_file(conn, embedder, str(pdf))
+
+    assert stats["removed_stale"] == 1
+    remaining = [
+        row[0]
+        for row in conn.execute(
+            "SELECT chunk_text FROM chunks WHERE doc_sha256 = ?", (digest,)
+        )
+    ]
+    assert "eski parçalamadan kalan metin" not in remaining
+    assert kb.document_row(conn, digest)[3] == len(remaining)
 
 
 def test_same_pdf_content_under_a_different_name_is_still_deduplicated(conn, embedder, tmp_path):
@@ -538,7 +663,10 @@ def test_reset_replaces_the_database_only_after_a_successful_build(data_files, m
             raise RuntimeError("embedding servisi çöktü")
 
     monkeypatch.setattr(ingest_data, "load_embedding_client", Boom)
+    monkeypatch.setattr(ingest_data, "DEFAULT_RETRY_DELAY", 0)
 
+    # Tek tük chunk atlanması tolere ediliyor ama *hiçbiri* vektörlenemiyorsa
+    # bu bir arıza: çalışan veritabanı boş bir dosyayla değiştirilmemeli.
     with pytest.raises(RuntimeError, match="çöktü"):
         ingest_data.execute(_args(data_files, "--reset"))
 
@@ -551,6 +679,34 @@ def test_reset_replaces_the_database_only_after_a_successful_build(data_files, m
 
     leftovers = list(Path(data_files["db"]).parent.glob("*.building-*"))
     assert leftovers == [], "yarım kalan geçici veritabanı silinmeli"
+
+
+def test_a_single_unembeddable_chunk_does_not_abort_the_build(data_files, monkeypatch):
+    """Bir chunk vektörlenemezse kurulum sürmeli — ama eksiklik raporlanmalı.
+
+    Gerçek kurulumda tek bir uzun chunk'ın SDK tarafından iptal edilmesi
+    45 dakikalık ingest'i tamamen düşürüyordu.
+    """
+    failing_text = {"count": 0}
+
+    class OneBadChunk(FakeEmbeddingClient):
+        def __init__(self):
+            super().__init__(batch=False)
+
+        def generate_embedding(self, text):
+            if "G0032" in text:
+                failing_text["count"] += 1
+                raise RuntimeError("Operation was cancelled")
+            return super().generate_embedding(text)
+
+    monkeypatch.setattr(ingest_data, "load_embedding_client", OneBadChunk)
+    monkeypatch.setattr(ingest_data, "DEFAULT_RETRY_DELAY", 0)
+
+    summary = ingest_data.execute(_args(data_files, "--reset"))
+
+    assert failing_text["count"] > 1, "geçici arıza sayılıp yeniden denenmeli"
+    assert summary["embedding_failures"], "atlanan chunk sessizce kaybolmamalı"
+    assert summary["counts"]["total"] > 0, "diğer kaynaklar yine de kurulmalı"
 
 
 def test_dry_run_writes_nothing_and_loads_no_model(data_files, monkeypatch):

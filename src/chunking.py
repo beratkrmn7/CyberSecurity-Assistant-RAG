@@ -11,51 +11,119 @@ DEFAULT_MAX_WORDS = 150
 DEFAULT_OVERLAP_WORDS = 30
 MIN_CHUNK_CHARS = 50
 
+# Karakter üst sınırı. Kelime limiti tek başına yetmiyor: CTI raporlarındaki
+# IOC/hash tabloları noktalama içermediği için tek bir dev "cümle" olarak
+# çıkıyor ve sözcükleri de uzun (64 karakterlik SHA-256'lar).
+#
+# Sınır ölçümle seçildi — embedding maliyeti uzunlukla doğrusal değil:
+#
+#     3062 karakter ->  3.0 sn        5108 karakter -> 18.1 sn
+#     6122 karakter -> 40.8 sn (yük altında "Operation was cancelled")
+#
+# 3000 karaktere kadar süre düz; ötesinde patlıyor ve Foundry Local isteği
+# iptal edip ingest'i tamamen düşürüyor. Sınır o düz bölgenin ucunda.
+MAX_CHUNK_CHARS = 3000
 
-def smart_chunk_text(text, max_words=DEFAULT_MAX_WORDS, overlap_words=DEFAULT_OVERLAP_WORDS):
+
+def _split_oversized(sentence, max_words, max_chars):
+    """Tek başına sınırları aşan bir "cümleyi" kelime pencerelerine böler.
+
+    Noktalama içermeyen tablolar cümle ayırıcısına takılmıyor; bölünmezse
+    parça sınırsız büyüyor. Sözcük sınırlarında kesiyoruz: bir hash'i ya da
+    alan adını ortadan bölmek onu aranamaz hâle getirirdi.
+
+    Tek bir sözcük `max_chars`'tan uzunsa bölünmeden kendi parçasında kalır —
+    uydurma bir yerde kesmektense sınırın aşıldığı görünür olsun.
+    """
+    parts = []
+    current = []
+    current_chars = 0
+
+    for word in sentence.split():
+        extra = len(word) + (1 if current else 0)
+        if current and (len(current) + 1 > max_words or current_chars + extra > max_chars):
+            parts.append(" ".join(current))
+            current, current_chars, extra = [], 0, len(word)
+        current.append(word)
+        current_chars += extra
+
+    if current:
+        parts.append(" ".join(current))
+    return parts
+
+
+def _overlap_tail(sentences, overlap_words):
+    """Sonraki parçaya taşınacak son cümleleri seçer (en fazla `overlap_words`)."""
+    tail = []
+    count = 0
+    for sentence in reversed(sentences):
+        words = len(sentence.split())
+        if count + words > overlap_words:
+            break
+        tail.insert(0, sentence)
+        count += words
+    return tail
+
+
+def smart_chunk_text(
+    text,
+    max_words=DEFAULT_MAX_WORDS,
+    overlap_words=DEFAULT_OVERLAP_WORDS,
+    max_chars=MAX_CHUNK_CHARS,
+):
     """Metni cümle bütünlüğünü koruyarak parçalara böler.
 
     Klasik "her N kelimede bir kes" yaklaşımı cümleleri ortadan bölüp anlam
     kaybına yol açar. Burada önce cümlelere ayırıyoruz, sonra kelime limitine
     kadar cümleleri grupluyoruz. Ardışık parçalar arasında `overlap_words`
     kadar örtüşme bırakılır ki parça sınırına denk gelen bilgi kaybolmasın.
+
+    Parçalar hem `max_words` hem `max_chars` sınırına uyar. Sınırları tek
+    başına aşan bir cümle önce kelime pencerelerine bölünür; eski sürüm onu
+    olduğu gibi parçaya koyuyor ve 6122 karakterlik chunk'lar üretiyordu.
     """
     sentences = re.split(r"(?<=[.!?])\s+", text.replace("\n", " "))
 
-    chunks = []
-    current_chunk_sentences = []
-    current_word_count = 0
-
+    # Hiçbir birim tek başına sınırı aşmasın: gruplama ancak o zaman sınırı
+    # koruyabilir.
+    units = []
     for sentence in sentences:
         sentence = sentence.strip()
         if not sentence:
             continue
-
-        word_count = len(sentence.split())
-
-        if current_word_count + word_count <= max_words:
-            current_chunk_sentences.append(sentence)
-            current_word_count += word_count
+        if len(sentence.split()) > max_words or len(sentence) > max_chars:
+            units.extend(_split_oversized(sentence, max_words, max_chars))
         else:
-            if current_chunk_sentences:
-                chunks.append(" ".join(current_chunk_sentences))
+            units.append(sentence)
 
-            # Örtüşme: sondaki cümleleri overlap_words limitine kadar sakla
-            overlap_sentences = []
-            overlap_count = 0
-            for s in reversed(current_chunk_sentences):
-                s_words = len(s.split())
-                if overlap_count + s_words <= overlap_words:
-                    overlap_sentences.insert(0, s)
-                    overlap_count += s_words
-                else:
-                    break
+    chunks = []
+    current = []
+    current_words = 0
+    current_chars = 0
 
-            current_chunk_sentences = overlap_sentences + [sentence]
-            current_word_count = sum(len(s.split()) for s in current_chunk_sentences)
+    for unit in units:
+        unit_words = len(unit.split())
+        extra = len(unit) + (1 if current else 0)
 
-    if current_chunk_sentences:
-        chunks.append(" ".join(current_chunk_sentences))
+        if current and (current_words + unit_words > max_words
+                        or current_chars + extra > max_chars):
+            chunks.append(" ".join(current))
+
+            current = _overlap_tail(current, overlap_words)
+            # Örtüşme, sınırı zaten dolduran bir birimin önüne geçmemeli;
+            # aksi hâlde "örtüşme + birim" yeniden sınırı aşardı.
+            if current and len(" ".join(current)) + 1 + len(unit) > max_chars:
+                current = []
+            current_words = sum(len(s.split()) for s in current)
+            current_chars = len(" ".join(current))
+            extra = len(unit) + (1 if current else 0)
+
+        current.append(unit)
+        current_words += unit_words
+        current_chars += extra
+
+    if current:
+        chunks.append(" ".join(current))
 
     return chunks
 
