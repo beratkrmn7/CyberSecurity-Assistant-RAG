@@ -108,6 +108,11 @@
 
   --read-w: 46rem;   /* okunabilir satır uzunluğu üst sınırı */
   --speed:  .18s;
+
+  /* Başlığın yüksekliği: 34 px düğme + 2×10 px dolgu. Yalnızca dar ekranda
+     görünüm alanına sabitlenen açılır paneli başlığın altına yerleştirmek için
+     kullanılıyor; `.topbar` dolgusu değişirse burası da güncellenmeli. */
+  --header-h: 54px;
 }
 
 /* ── Temel ─────────────────────────────────────────────────── */
@@ -653,6 +658,9 @@ code, kbd, .mono { font-family: var(--mono); }
 
 /* ── Duyarlı düzen ─────────────────────────────────────────── */
 @media (max-width: 860px) {
+  /* Başlık dolgusu 10 px'den 9 px'e iniyor; panelin yerleştiği yükseklik de
+     onunla birlikte kısalmalı. */
+  :root { --header-h: 52px; }
   .transcript { padding: 20px 14px 8px; }
   .composer-wrap { padding: 8px 14px 12px; }
   .topbar { padding: 9px 14px; gap: 10px; }
@@ -669,6 +677,28 @@ code, kbd, .mono { font-family: var(--mono); }
   .brand-text { display: none; }
   .status-pills { flex-wrap: nowrap; overflow: hidden; }
   .pill { font-size: 10.5px; padding: 3px 8px; gap: 5px; }
+
+  /* Yükleme paneli masaüstünde düğmeye göre `right: 0` ile açılıyor. Düğmenin
+     sağında iki düğme daha (yeni sohbet, tema) durduğu için panelin sağ kenarı
+     görünüm alanının 94 px soluna düşüyor; 300 px genişlikte panel 375 px'de
+     19 px, 320 px'de 66 px sol kenarın dışına taşıyordu. `body { overflow:
+     hidden }` sayfayı yatay kaydırmadığı için taşan kısım kayboluyordu —
+     dosya seçme alanı kırpılıyordu.
+
+     Dar ekranda panel bağlayıcıdan koparılıp görünüm alanına sabitleniyor:
+     iki kenardan eşit boşluk, genişliği kalan alan belirliyor. Masaüstü
+     yerleşimi değişmiyor. */
+  .popover {
+    position: fixed;
+    top: calc(var(--header-h) + 6px);
+    left: 12px;
+    right: 12px;
+    width: auto;
+    /* Klavye açıkken ya da çok kısa ekranda panel başlığın altından taşmasın. */
+    max-height: calc(100vh - var(--header-h) - 24px);
+    max-height: calc(100dvh - var(--header-h) - 24px);
+    overflow-y: auto;
+  }
 }
 
 @media (max-width: 560px) {

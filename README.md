@@ -609,6 +609,41 @@ yerinde duruyor:
 `MIN_SCORE`, `TOP_K`, `HYBRID_BETA`, modeller, prompt'lar, retrieval, üretim, SSE ve
 veritabanı bu sadeleştirmede **değişmedi**; iş yalnızca `web/` altındaki üç dosyada.
 
+### "Yeni sohbet" oturumu da sıfırlar
+
+Başlıktaki **+** düğmesi yalnızca ekranı temizlemiyor: `state.sessionId` de
+yeniden üretiliyor (`resetConversation`, `web/app.js`).
+
+Neden önemli: sunucu son turun chunk'larını oturum kimliğine göre saklıyor
+(`_remember_chunks` / `_recall_chunks`) ve **belirsiz** bir takip sorusunda
+("bunları detaylandır") o chunk'lara dönüyor. Kimlik sabit kalsaydı, sohbet
+temizlendikten sonra sorulan ilk belirsiz soru önceki konuşmanın kayıtlarına
+bağlanabilirdi — kullanıcının ekranda göremediği bir bağlam sızıntısı.
+
+Kimlik üreten tek yer var (`newSessionId`): ilk açılış da sıfırlama da onu
+kullanıyor. `crypto.randomUUID` yalnızca güvenli bağlamlarda tanımlı olduğu için
+(uygulama LAN üzerinden düz `http://` ile açılabilir) yedek yol zaman damgasına
+rastgele bir sonek ekliyor; salt `Date.now()` olsaydı aynı milisaniyede iki kez
+tıklandığında sıfırlama sessizce etkisiz kalırdı. Davranış Node ile
+çalıştırılarak sınanıyor: `tests/test_web.py`.
+
+### Dar ekranda yükleme paneli
+
+PDF paneli masaüstünde düğmeye göre açılıyor (`position: absolute; right: 0`).
+Düğmenin sağında iki düğme daha durduğu için panelin sağ kenarı görünüm alanının
+94 px soluna düşüyor; 300 px'lik panel dar ekranda sol kenardan taşıyordu ve
+`body { overflow: hidden }` yüzünden taşan kısım kayboluyordu. Ölçüldü:
+
+| Genişlik | Eski panel sol kenarı | Yeni |
+|---|---|---|
+| 375 px | −19 px (kırpık) | 12 px |
+| 320 px | −66 px (kırpık) | 12 px |
+
+`max-width: 640px` altında panel bağlayıcıdan koparılıp görünüm alanına
+sabitleniyor: iki kenardan 12 px boşluk, genişliği kalan alan belirliyor, üst
+konumu `--header-h` değişkeninden geliyor ve kısa ekranda `overflow-y: auto` ile
+kaydırılabiliyor. **Masaüstü yerleşimi değişmedi.**
+
 ### Tema sistemi
 
 İki tema var ve ikisi de aynı anlamsal değişken kümesini doldurur

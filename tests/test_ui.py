@@ -246,10 +246,24 @@ def test_baslik_eylemi_var(page, element_id):
     assert attrs.get("aria-label"), f"{element_id} erişilebilir ad taşımıyor"
 
 
-def test_yeni_sohbet_gecmisi_temizliyor(app_js):
+def test_yeni_sohbet_sohbeti_ve_oturumu_sifirliyor(app_js):
     block = app_js.split('$("clearChat").addEventListener', 1)[1].split("});", 1)[0]
-    assert "state.messages = []" in block
+    assert "if (state.busy) return;" in block, "üretim sürerken sıfırlama olmamalı"
+    assert "resetConversation(state)" in block
+    assert "closeUploadPop()" in block, "açık yükleme paneli kapanmalı"
     assert "renderThread()" in block
+
+
+def test_oturum_kimligi_tek_bir_ureticiden_geliyor(app_js_code):
+    """Başlangıç değeri ile sıfırlama aynı yedekli mantığı paylaşmalı.
+
+    Ayrıştığı anda ikisinden biri (`crypto.randomUUID` yokken) sessizce farklı
+    davranır; sıfırlama tarafındaki bir kusur ancak canlıda fark edilirdi.
+    """
+    assert "sessionId: newSessionId()" in app_js_code
+    block = app_js_code.split("function resetConversation(", 1)[1].split("\n}", 1)[0]
+    assert "s.messages = []" in block
+    assert "s.sessionId = newSessionId()" in block
 
 
 # ── PDF yükleme (başlıktaki açılır panel) ────────────────────────
@@ -273,6 +287,41 @@ def test_tekrarlanan_belge_ayrica_bildiriliyor(app_js):
     """"0 chunk eklendi" demek yüklemenin başarısız olduğu izlenimi verirdi."""
     assert "data.duplicate" in app_js
     assert "zaten bilgi tabanında" in app_js
+
+
+def test_masaustunde_panel_dugmeye_gore_konumlaniyor(css):
+    """Dar ekran düzeltmesi masaüstü yerleşimini değiştirmemeli."""
+    block = css.split("\n.popover {", 1)[1].split("}", 1)[0]
+    assert "position: absolute" in block
+    assert "right: 0" in block
+    assert "top: calc(100% + 8px)" in block
+
+
+def test_yukleme_paneli_dar_ekranda_gorunum_alanina_sabitleniyor(css):
+    """Panel 320-375 px'de sol kenardan taşıyordu.
+
+    `right: 0` düğmeye göreliydi; düğmenin sağında iki düğme daha durduğu için
+    300 px'lik panel 375 px'de 19 px, 320 px'de 66 px dışarı çıkıyor ve
+    `body { overflow: hidden }` yüzünden kırpılıyordu. Dar ekranda panel
+    görünüm alanına sabitleniyor.
+    """
+    dar = css.split("@media (max-width: 640px) {", 1)[1].split("\n}", 1)[0]
+    block = dar.split(".popover {", 1)[1].split("}", 1)[0]
+
+    assert "position: fixed" in block
+    assert "left:" in block and "right:" in block, "iki kenardan da boşluk olmalı"
+    assert "width: auto" in block, "genişliği kalan alan belirlemeli"
+    assert "max-height:" in block and "overflow-y: auto" in block, (
+        "kısa ekranda panel kaydırılabilir olmalı"
+    )
+    assert "var(--header-h)" in block, "panel başlığın altına yerleşmeli"
+
+
+def test_baslik_yuksekligi_degiskeni_iki_kirilimda_da_tanimli(css):
+    """Panelin üst konumu bu değişkene dayanıyor; eksikse panel başlığa biner."""
+    assert "--header-h:" in css.split("--read-w:", 1)[1].split("}", 1)[0]
+    dar = css.split("@media (max-width: 860px) {", 1)[1].split("\n}", 1)[0]
+    assert "--header-h:" in dar, "dar ekranda başlık dolgusu değişiyor"
 
 
 # ── Boş durum ve örnek sorular ───────────────────────────────────
@@ -315,7 +364,9 @@ def test_sse_akisi_duruyor(app_js):
 
 def test_oturum_kimligi_gonderiliyor(app_js):
     """Takip soruları sunucudaki önceki chunk'lara oturum kimliğiyle bağlanıyor."""
-    assert "session_id: state.sessionId" in app_js
+    block = app_js.split("function askBody(", 1)[1].split("\n}", 1)[0]
+    assert "session_id: s.sessionId" in block
+    assert "body: JSON.stringify(askBody(state, question))" in app_js
 
 
 def test_kaynak_aciklamasi_acilir_kalmaya_devam_ediyor(app_js, css):
@@ -332,8 +383,9 @@ def test_esik_alti_reddi_isaretleniyor(app_js, css):
 
 def test_secili_kaynak_ve_severity_alanlari_istek_govdesinde_duruyor(app_js):
     """Filtre denetimleri kalktı ama istek sözleşmesi değişmedi."""
-    assert "sources: [...state.sources]" in app_js
-    assert "severities: [...state.severities]" in app_js
+    block = app_js.split("function askBody(", 1)[1].split("\n}", 1)[0]
+    assert "sources: [...s.sources]" in block
+    assert "severities: [...s.severities]" in block
 
 
 # ── Giriş alanı ve erişilebilirlik ───────────────────────────────
@@ -382,6 +434,7 @@ def test_kaydirma_cubuklari_temali(css):
 
 def test_dar_ekran_duzeni_tanimli(css):
     assert "@media (max-width: 860px)" in css
+    assert "@media (max-width: 640px)" in css
     assert "@media (max-width: 560px)" in css
 
 

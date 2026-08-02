@@ -39,8 +39,23 @@ const store = {
 
 const THEME_KEY = "ui.theme";
 
+/* Oturum kimliği üretir.
+ *
+ * `crypto.randomUUID` her ortamda yok: yalnızca güvenli bağlamlarda tanımlı, ve
+ * uygulama `http://127.0.0.1` dışında bir adresten (ör. LAN üzerinden `http://`)
+ * açıldığında yoktur. Yedek yolda zaman damgasına rastgele bir sonek ekleniyor:
+ * "yeni sohbet" aynı milisaniye içinde iki kez tıklanırsa yalnızca `Date.now()`
+ * aynı kimliği üretir ve sıfırlama sessizce etkisiz kalırdı.
+ *
+ * Saf fonksiyon — DOM'a dokunmaz, testten doğrudan çağrılabilir.
+ */
+function newSessionId() {
+  if (typeof crypto !== "undefined" && crypto.randomUUID) return crypto.randomUUID();
+  return `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
 const state = {
-  sessionId: (crypto.randomUUID ? crypto.randomUUID() : String(Date.now())),
+  sessionId: newSessionId(),
   messages: [],            // {role, content, sources?, refused?, failed?}
   // Severity ve kaynak filtreleri arayüzden kaldırıldı ama **istek sözleşmesi**
   // değişmedi: alanlar her istekte gönderilmeye devam ediyor, şimdilik boş.
@@ -330,6 +345,43 @@ function buildHistory(messages) {
     .map((m) => ({ role: m.role, content: m.content }));
 }
 
+/* `/api/ask` istek gövdesi.
+ *
+ * `ask()` içinde satır içi kurulmuyor çünkü o fonksiyon DOM'a bağlı ve testten
+ * çağrılamıyor; gövde ayrı ve saf olduğunda "hangi oturum kimliği gidiyor"
+ * sorusu kaynakta kalıp aramakla değil çalıştırarak doğrulanabiliyor
+ * (`tests/test_web.py`).
+ *
+ * `severities` / `sources` arayüzde denetimi olmayan ama sözleşmede duran
+ * alanlar; `Set` oldukları için diziye açılıyorlar.
+ */
+function askBody(s, question) {
+  return {
+    question,
+    session_id: s.sessionId,
+    history: buildHistory(s.messages),
+    severities: [...s.severities],
+    sources: [...s.sources],
+  };
+}
+
+/* "Yeni sohbet": sohbeti **ve sunucudaki bağlamı** birlikte sıfırlar.
+ *
+ * Yalnızca `messages = []` yetmiyor. Sunucu son turun chunk'larını oturum
+ * kimliğine göre saklıyor (`server.py`, `_remember_chunks` / `_recall_chunks`)
+ * ve belirsiz bir takip sorusunda ("bunları detaylandır") onlara dönüyor.
+ * Kimlik aynı kalırsa temizlenmiş sohbetten sonra sorulan ilk belirsiz soru
+ * ÖNCEKİ konuşmanın kayıtlarına bağlanabilir — kullanıcının göremediği bir
+ * bağlam sızıntısı. Bu yüzden sıfırlama yeni bir kimlik üretiyor.
+ *
+ * Saf fonksiyon: verilen durumu yerinde günceller, DOM'a dokunmaz.
+ */
+function resetConversation(s) {
+  s.messages = [];
+  s.sessionId = newSessionId();
+  return s;
+}
+
 async function ask(question) {
   if (state.busy) return;
 
@@ -383,13 +435,7 @@ async function ask(question) {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       signal: state.controller.signal,
-      body: JSON.stringify({
-        question,
-        session_id: state.sessionId,
-        history: buildHistory(state.messages),
-        severities: [...state.severities],
-        sources: [...state.sources],
-      }),
+      body: JSON.stringify(askBody(state, question)),
     });
 
     if (!res.ok) throw new Error(`Sunucu ${res.status} döndürdü`);
@@ -673,8 +719,10 @@ function initUpload() {
 
 function initShell() {
   $("clearChat").addEventListener("click", () => {
+    // Üretim sürerken sıfırlama yok: akan cevap, artık geçmişte olmayan bir
+    // mesaja yazmaya devam ederdi.
     if (state.busy) return;
-    state.messages = [];
+    resetConversation(state);
     closeUploadPop();
     renderThread();
   });
