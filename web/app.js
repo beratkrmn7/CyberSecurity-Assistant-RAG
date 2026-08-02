@@ -8,6 +8,11 @@
  * Kaynaklar mesaj nesnesinin içinde saklanır, ayrı bir yerde değil: Streamlit
  * sürümünde geçmişte yalnızca metin tutulduğu için sayfa her yenilendiğinde
  * eski cevapların kaynakları kayboluyordu.
+ *
+ * Arayüz kasıtlı olarak sade: kenar çubuğu, filtre denetimleri, tanılama ve
+ * yalnızca-retrieval anahtarları kaldırıldı. Sunucu yetenekleri aynen duruyor
+ * (`/api/score`, `/api/runtime`, `severities` / `sources` istek alanları);
+ * yalnızca görünür denetimleri kalktı.
  */
 
 const $ = (id) => document.getElementById(id);
@@ -33,11 +38,28 @@ const store = {
 };
 
 const THEME_KEY = "ui.theme";
-const DIAG_KEY = "ui.diagnostics";
+
+/* Oturum kimliği üretir.
+ *
+ * `crypto.randomUUID` her ortamda yok: yalnızca güvenli bağlamlarda tanımlı, ve
+ * uygulama `http://127.0.0.1` dışında bir adresten (ör. LAN üzerinden `http://`)
+ * açıldığında yoktur. Yedek yolda zaman damgasına rastgele bir sonek ekleniyor:
+ * "yeni sohbet" aynı milisaniye içinde iki kez tıklanırsa yalnızca `Date.now()`
+ * aynı kimliği üretir ve sıfırlama sessizce etkisiz kalırdı.
+ *
+ * Saf fonksiyon — DOM'a dokunmaz, testten doğrudan çağrılabilir.
+ */
+function newSessionId() {
+  if (typeof crypto !== "undefined" && crypto.randomUUID) return crypto.randomUUID();
+  return `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
 
 const state = {
-  sessionId: (crypto.randomUUID ? crypto.randomUUID() : String(Date.now())),
-  messages: [],            // {role, content, sources?, refused?, failed?, metrics?}
+  sessionId: newSessionId(),
+  messages: [],            // {role, content, sources?, refused?, failed?}
+  // Severity ve kaynak filtreleri arayüzden kaldırıldı ama **istek sözleşmesi**
+  // değişmedi: alanlar her istekte gönderilmeye devam ediyor, şimdilik boş.
+  // Sunucu tarafındaki filtreleme yeteneği (`/api/ask`, `/api/score`) duruyor.
   severities: new Set(),
   sources: new Set(),
   meta: null,
@@ -48,10 +70,7 @@ const state = {
   // çizimi veya son olayları, o sırada başlamış YENİ bir mesajı değiştirmemeli;
   // her geri çağırma kendi numarasını doğrular.
   requestSeq: 0,
-  // Görünüm tercihleri. Tanılama varsayılan olarak KAPALI: süre ölçümleri
-  // geliştirme için değerli ama normal kullanımda sohbeti boğuyordu.
-  themePref: "system",     // "light" | "dark" | "system"
-  diagnostics: false,
+  theme: "dark",           // "light" | "dark"
 };
 
 /* Sunucunun bildirdiği aşamalar. Eskiden arayüz 8 saniye sonra körlemesine
@@ -121,14 +140,6 @@ const SHIELD_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" s
   <path d="M12 2.5 4.5 5.8v5.7c0 4.6 3.1 8.9 7.5 10 4.4-1.1 7.5-5.4 7.5-10V5.8L12 2.5Z"/>
   <path d="m8.8 11.9 2.3 2.3 4.3-4.5"/></svg>`;
 
-const TICK_SVG = `<svg class="tick" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-  stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-  <path d="m5 12.5 5 5 9-11"/></svg>`;
-
-const BOX_TICK_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"
-  stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-  <path d="m5 12.5 5 5 9-11"/></svg>`;
-
 const SPARK_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"
   stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
   <path d="M12 3.5 13.7 9l5.5 1.7-5.5 1.7L12 18l-1.7-5.6L4.8 10.7 10.3 9 12 3.5Z"/></svg>`;
@@ -140,87 +151,46 @@ const scorePct = (score) => Math.max(2, Math.min(100, (score / 0.8) * 100));
 
 /* ── Tema ─────────────────────────────────────────────────── */
 
-const systemPrefersLight = () =>
-  Boolean(window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches);
+/** İlk açılışta tercih yoksa işletim sistemi ayarı başlangıç değeri olur.
+ *  Arayüzde görünür bir "sistem" seçeneği yok: kullanıcı bir kez seçtikten
+ *  sonra tercihi `localStorage`'da kalıcıdır. */
+const systemTheme = () =>
+  (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches)
+    ? "light" : "dark";
 
-/** Tercihi gerçek temaya çevirir ("system" işletim sistemine sorar). */
-function effectiveTheme(pref) {
-  if (pref === "light" || pref === "dark") return pref;
-  return systemPrefersLight() ? "light" : "dark";
-}
+/** Temayı uygular. `data-theme` kök öğede duruyor, CSS'in tamamı oradan
+ *  besleniyor. Sayfa açılışındaki ilk atama `index.html` içindeki satır içi
+ *  betikte yapılır ki stil dosyası inerken bir kare boyunca yanlış tema
+ *  görünmesin. */
+function applyTheme(theme, { persist = true } = {}) {
+  state.theme = theme === "light" ? "light" : "dark";
+  document.documentElement.setAttribute("data-theme", state.theme);
+  if (persist) store.set(THEME_KEY, state.theme);
 
-/** Temayı uygular ve denetimleri durumla eşitler.
- *
- *  `data-theme` kök öğede duruyor, CSS'in tamamı oradan besleniyor. Sayfa
- *  açılışındaki ilk atama `index.html` içindeki satır içi betikte yapılır ki
- *  stil dosyası inerken bir kare boyunca yanlış tema görünmesin. */
-function applyTheme(pref, { persist = true } = {}) {
-  state.themePref = pref;
-  const theme = effectiveTheme(pref);
-  document.documentElement.setAttribute("data-theme", theme);
-  if (persist) store.set(THEME_KEY, pref);
-
-  document.querySelectorAll("#themeSwitch .seg").forEach((btn) => {
-    btn.setAttribute("aria-checked", String(btn.dataset.themeValue === pref));
-  });
-
-  const quick = $("themeQuick");
-  if (quick) {
-    const next = theme === "dark" ? "Açık" : "Koyu";
-    quick.setAttribute("aria-label", `${next} temaya geç`);
-    quick.title = `${next} temaya geç`;
+  const btn = $("themeQuick");
+  if (btn) {
+    const next = state.theme === "dark" ? "Açık" : "Koyu";
+    btn.setAttribute("aria-label", `${next} temaya geç`);
+    btn.title = `${next} temaya geç`;
   }
 }
 
 function initTheme() {
-  const saved = store.get(THEME_KEY, "system");
-  applyTheme(["light", "dark", "system"].includes(saved) ? saved : "system",
+  const saved = store.get(THEME_KEY);
+  applyTheme(saved === "light" || saved === "dark" ? saved : systemTheme(),
              { persist: false });
 
-  // "Sistem" seçiliyken işletim sistemi teması değişirse anında takip edilir.
-  if (window.matchMedia) {
-    const query = window.matchMedia("(prefers-color-scheme: light)");
-    const onChange = () => {
-      if (state.themePref === "system") applyTheme("system", { persist: false });
-    };
-    if (query.addEventListener) query.addEventListener("change", onChange);
-    else if (query.addListener) query.addListener(onChange);
-  }
-
-  document.querySelectorAll("#themeSwitch .seg").forEach((btn) => {
-    btn.addEventListener("click", () => applyTheme(btn.dataset.themeValue));
-  });
-
-  // Başlıktaki hızlı düğme iki tema arasında gider gelir; "sistem" seçiliyken
-  // o an görünenin tersine geçer.
   $("themeQuick").addEventListener("click", () => {
-    applyTheme(effectiveTheme(state.themePref) === "dark" ? "light" : "dark");
+    applyTheme(state.theme === "dark" ? "light" : "dark");
   });
-}
-
-/* ── Tanılama modu ────────────────────────────────────────── */
-
-/** Tanılama yalnızca **gösterimi** değiştirir: sunucudan gelen hiçbir değer
- *  yeniden hesaplanmaz, yalnızca gizlenir ya da gösterilir. */
-function applyDiagnostics(on, { persist = true } = {}) {
-  state.diagnostics = on;
-  $("diagMode").checked = on;
-  if (persist) store.set(DIAG_KEY, on ? "1" : "0");
-  renderPills();
-  renderModelInfo();
-  renderThread();
-}
-
-function initDiagnostics() {
-  applyDiagnostics(store.get(DIAG_KEY, "0") === "1", { persist: false });
-  $("diagMode").addEventListener("change", (e) => applyDiagnostics(e.target.checked));
 }
 
 /* ── Kaynak kartı ─────────────────────────────────────────── */
 
-function sourcesEl(sources, { previews = false } = {}) {
-  const min = state.meta ? state.meta.min_score : 0.4;
-
+/** Cevabın altındaki açılır kaynak listesi. Kapalı başlar; hangi kayıtların
+ *  kullanıldığı bu projenin ana çıktılarından biri olduğu için cevapla birlikte
+ *  saklanır ve sohbet yeniden çizildiğinde de durur. */
+function sourcesEl(sources) {
   const details = document.createElement("details");
   details.className = "sources";
 
@@ -236,7 +206,6 @@ function sourcesEl(sources, { previews = false } = {}) {
   body.className = "sources-body";
 
   for (const s of sources) {
-    const passes = s.passes !== false;
     const row = document.createElement("div");
     row.className = "src";
 
@@ -247,60 +216,18 @@ function sourcesEl(sources, { previews = false } = {}) {
     row.innerHTML = `
       <div class="src-name">${escapeHtml(s.source)}</div>
       <div class="score">
-        <div class="score-val${passes ? "" : " fail"}">${s.score.toFixed(3)}</div>
+        <div class="score-val">${s.score.toFixed(3)}</div>
         <div class="score-bar">
-          <div class="score-fill${passes ? "" : " fail"}" style="width:${scorePct(s.score)}%"></div>
-          <div class="score-mark" style="left:${scorePct(min)}%"></div>
+          <div class="score-fill" style="width:${scorePct(s.score)}%"></div>
         </div>
       </div>
       <div class="src-meta">${sev}<span>${escapeHtml(s.id)}</span></div>`;
 
-    if (previews && s.preview) {
-      const p = document.createElement("div");
-      p.className = "src-preview";
-      p.textContent = s.preview + "…";
-      row.append(p);
-    }
     body.append(row);
   }
 
-  const foot = document.createElement("div");
-  foot.className = "sources-foot";
-  foot.textContent = `eşik ${min.toFixed(2)} · sarı çizgi eşiğin çubuk üzerindeki yeri`;
-  body.append(foot);
-
   details.append(body);
   return details;
-}
-
-/* ── Süre özeti ───────────────────────────────────────────── */
-
-const secs = (ms) => (ms == null ? null : (ms / 1000).toFixed(1) + " sn");
-
-/** Sunucunun ölçtüğü süreleri kompakt bir satıra çevirir.
- *
- *  `paintMs` istemci tarafında ölçülür: ilk token'ın SSE olayı olarak
- *  alınmasıyla ekrana çizilmesi arasındaki süre. Ayrı gösteriliyor ki
- *  "yavaşlık arayüzden mi geliyor" sorusu tahminle değil ölçümle
- *  cevaplanabilsin.
- *
- *  Yalnızca tanılama modunda çağrılır. Değerler burada hesaplanmıyor,
- *  sunucudan geldiği gibi yazılıyor. */
-function metricsEl(m) {
-  const bits = [];
-  if (m.model_was_loaded_for_request) bits.push(`model yükleme ${secs(m.model_load_ms)}`);
-  bits.push(`retrieval ${secs(m.retrieval_ms)}`);
-  bits.push(`sıra ${secs(m.queue_wait_ms)}`);
-  if (m.first_token_ms != null) bits.push(`ilk token ${secs(m.first_token_ms)}`);
-  bits.push(`toplam ${secs(m.total_ms)}`);
-  if (m.paint_ms != null) bits.push(`çizim ${secs(m.paint_ms)}`);
-  bits.push(`pid ${m.process_id}`);
-
-  const el = document.createElement("div");
-  el.className = "metrics";
-  el.textContent = bits.join(" · ");
-  el.title = `request_id ${m.request_id}`;
-  return el;
 }
 
 /* ── Mesaj çizimi ─────────────────────────────────────────── */
@@ -333,7 +260,7 @@ function botShell() {
   return { el, body, answer };
 }
 
-/** Örnek soru kartı. Tıklanınca soruyu mevcut sohbet akışıyla gönderir. */
+/** Örnek soru kartı. Tıklanınca soruyu normal sohbet akışıyla gönderir. */
 function exampleCard(text) {
   const b = document.createElement("button");
   b.type = "button";
@@ -342,15 +269,13 @@ function exampleCard(text) {
   b.append(document.createTextNode(text));
   b.addEventListener("click", () => {
     if (state.busy) return;
-    closeSidebar();
-    hideExamplePopover();
     ask(text);
   });
   return b;
 }
 
-/** Boş durum ekranı: yalnızca hiç mesaj yokken gösterilir. Örnek sorular
- *  kenar çubuğundan buraya taşındı, kalıcı yer kaplamıyorlar. */
+/** Boş durum ekranı: yalnızca hiç mesaj yokken gösterilir. Örnek sorular ilk
+ *  mesajla birlikte kaybolur, yerini mesaj geçmişi alır. */
 function emptyStateEl() {
   const node = $("emptyTpl").content.firstElementChild.cloneNode(true);
   const grid = node.querySelector("#exampleGrid");
@@ -381,7 +306,6 @@ function renderThread() {
     if (m.failed) answer.classList.add("failed");
     answer.innerHTML = m.failed ? m.content : renderMd(m.content);
     if (m.sources && m.sources.length) body.append(sourcesEl(m.sources));
-    if (m.metrics && state.diagnostics) body.append(metricsEl(m.metrics));
     thread.append(el);
   }
 
@@ -421,14 +345,49 @@ function buildHistory(messages) {
     .map((m) => ({ role: m.role, content: m.content }));
 }
 
+/* `/api/ask` istek gövdesi.
+ *
+ * `ask()` içinde satır içi kurulmuyor çünkü o fonksiyon DOM'a bağlı ve testten
+ * çağrılamıyor; gövde ayrı ve saf olduğunda "hangi oturum kimliği gidiyor"
+ * sorusu kaynakta kalıp aramakla değil çalıştırarak doğrulanabiliyor
+ * (`tests/test_web.py`).
+ *
+ * `severities` / `sources` arayüzde denetimi olmayan ama sözleşmede duran
+ * alanlar; `Set` oldukları için diziye açılıyorlar.
+ */
+function askBody(s, question) {
+  return {
+    question,
+    session_id: s.sessionId,
+    history: buildHistory(s.messages),
+    severities: [...s.severities],
+    sources: [...s.sources],
+  };
+}
+
+/* "Yeni sohbet": sohbeti **ve sunucudaki bağlamı** birlikte sıfırlar.
+ *
+ * Yalnızca `messages = []` yetmiyor. Sunucu son turun chunk'larını oturum
+ * kimliğine göre saklıyor (`server.py`, `_remember_chunks` / `_recall_chunks`)
+ * ve belirsiz bir takip sorusunda ("bunları detaylandır") onlara dönüyor.
+ * Kimlik aynı kalırsa temizlenmiş sohbetten sonra sorulan ilk belirsiz soru
+ * ÖNCEKİ konuşmanın kayıtlarına bağlanabilir — kullanıcının göremediği bir
+ * bağlam sızıntısı. Bu yüzden sıfırlama yeni bir kimlik üretiyor.
+ *
+ * Saf fonksiyon: verilen durumu yerinde günceller, DOM'a dokunmaz.
+ */
+function resetConversation(s) {
+  s.messages = [];
+  s.sessionId = newSessionId();
+  return s;
+}
+
 async function ask(question) {
   if (state.busy) return;
 
+  closeUploadPop();
   state.messages.push({ role: "user", content: question });
   renderThread();
-
-  // Yalnızca retrieval modu: LLM hiç çağrılmaz.
-  if ($("scoreMode").checked) return runScoreProbe(question);
 
   const thread = $("transcript").querySelector(".thread");
   const { el, body, answer } = botShell();
@@ -459,21 +418,15 @@ async function ask(question) {
 
   let text = "";
   let sources = [];
-  let metrics = null;
   let refused = false;
   let failed = false;
   let pending = null;
-  // İlk token'ın *alındığı* an; ekrana çizildiği anla farkı istemci tarafı
-  // gecikmesini verir.
-  let firstTokenAt = null;
-  let paintMs = null;
 
   const paint = () => {
     pending = null;
     // İptal edilmiş bir isteğin geciken çizimi yeni mesajı bozmasın.
     if (mySeq !== state.requestSeq) return;
     answer.innerHTML = renderMd(text);
-    if (paintMs === null && firstTokenAt !== null) paintMs = performance.now() - firstTokenAt;
     box.scrollTop = box.scrollHeight;
   };
 
@@ -482,13 +435,7 @@ async function ask(question) {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       signal: state.controller.signal,
-      body: JSON.stringify({
-        question,
-        session_id: state.sessionId,
-        history: buildHistory(state.messages),
-        severities: [...state.severities],
-        sources: [...state.sources],
-      }),
+      body: JSON.stringify(askBody(state, question)),
     });
 
     if (!res.ok) throw new Error(`Sunucu ${res.status} döndürdü`);
@@ -528,7 +475,6 @@ async function ask(question) {
             phase.remove();
             clearInterval(ticker);
             answer.classList.add("streaming");
-            firstTokenAt = performance.now();
           }
           text += ev.text;
           // Her token'da yeniden çizmek yerine kareye bir kez çiz.
@@ -536,8 +482,6 @@ async function ask(question) {
         } else if (ev.type === "done") {
           text = ev.answer || text;
           refused = !!ev.below_threshold;
-        } else if (ev.type === "metrics") {
-          metrics = ev;
         } else if (ev.type === "error") {
           failed = true;
           const notice = ev.kind === "model"
@@ -549,6 +493,8 @@ async function ask(question) {
           // için kaynaklar iliştirilmez ve sunucu metriğinde generated=false.
           text = text ? renderMd(text) + notice : notice;
         }
+        // `metrics` olayı sunucuda ölçülüp loglanmaya devam ediyor; arayüz
+        // artık süre satırı göstermediği için burada okunmuyor.
       }
     }
   } catch (err) {
@@ -568,12 +514,10 @@ async function ask(question) {
   }
 
   answer.classList.remove("streaming");
-  if (metrics && paintMs !== null) metrics.paint_ms = Math.round(paintMs * 10) / 10;
   state.messages.push({
     role: "assistant",
     content: text || "Cevap üretilemedi.",
     sources: refused || failed ? [] : sources,
-    metrics,
     refused,
     failed,
   });
@@ -583,131 +527,9 @@ async function ask(question) {
   loadRuntime();
 }
 
-/* ── Yalnızca retrieval ───────────────────────────────────── */
-
-async function runScoreProbe(question) {
-  const thread = $("transcript").querySelector(".thread");
-  const { el, body, answer } = botShell();
-  answer.classList.add("refused");
-  answer.textContent = "Skorlar hesaplanıyor…";
-  thread.append(el);
-
-  setBusy(true);
-  try {
-    const res = await fetch("/api/score", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        question,
-        severities: [...state.severities],
-        sources: [...state.sources],
-      }),
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || `Sunucu ${res.status} döndürdü`);
-
-    const passing = data.results.filter((r) => r.passes).length;
-    answer.textContent = passing
-      ? `${passing} kayıt ${data.min_score.toFixed(2)} eşiğini geçti. ` +
-        `Bu modda LLM çağrılmaz; aşağıda ham benzerlik skorları var.`
-      : `Hiçbir kayıt ${data.min_score.toFixed(2)} eşiğini geçemedi — ` +
-        `normal modda bu soru reddedilirdi.`;
-
-    if (data.results.length) body.append(sourcesEl(data.results, { previews: true }));
-    state.messages.push({
-      role: "assistant",
-      content: answer.textContent,
-      sources: data.results,
-      refused: true,
-    });
-  } catch (err) {
-    answer.classList.remove("refused");
-    answer.classList.add("failed");
-    answer.innerHTML = `<b>Hata</b>${escapeHtml(err.message)}`;
-    state.messages.push({ role: "assistant", content: answer.innerHTML, failed: true });
-  } finally {
-    setBusy(false);
-    const box = $("transcript");
-    box.scrollTop = box.scrollHeight;
-  }
-}
-
-/* ── Filtreler ────────────────────────────────────────────── */
-
-/** Severity çipi. Seçili durum renge ek olarak onay işaretiyle de anlatılır. */
-function severityChip(label) {
-  const b = document.createElement("button");
-  b.type = "button";
-  b.className = `chip sev-${label}`;
-  b.setAttribute("aria-pressed", "false");
-  b.innerHTML = `${TICK_SVG}<span class="dot"></span><span class="name"></span>`;
-  b.querySelector(".name").textContent = label;
-
-  b.addEventListener("click", () => {
-    const on = state.severities.has(label);
-    on ? state.severities.delete(label) : state.severities.add(label);
-    b.setAttribute("aria-pressed", String(!on));
-    syncFilters();
-  });
-  return b;
-}
-
-/** Kaynak seçeneği. Uzun dosya adları kırpılmaz, sarılır. */
-function sourceOption(label) {
-  const b = document.createElement("button");
-  b.type = "button";
-  b.className = "src-option";
-  b.setAttribute("aria-pressed", "false");
-  b.innerHTML = `<span class="box">${BOX_TICK_SVG}</span><span class="name"></span>`;
-  b.querySelector(".name").textContent = label;
-  b.title = label;
-
-  b.addEventListener("click", () => {
-    const on = state.sources.has(label);
-    on ? state.sources.delete(label) : state.sources.add(label);
-    b.setAttribute("aria-pressed", String(!on));
-    syncFilters();
-  });
-  return b;
-}
-
-/** Kaynak seçeneklerinin görsel durumunu `state.sources` ile eşitler. */
-function syncSourceOptions() {
-  $("sourceChips").querySelectorAll(".src-option").forEach((btn) => {
-    const name = btn.querySelector(".name").textContent;
-    btn.setAttribute("aria-pressed", String(state.sources.has(name)));
-  });
-}
-
-/** Kaynak listesi kapalıyken ne seçili olduğunu tek satırda anlatır. */
-function renderSourceSummary() {
-  const total = state.meta ? state.meta.sources.length : 0;
-  const picked = state.sources.size;
-  $("sourceSummary").textContent = picked
-    ? `${picked} kaynak seçili`
-    : (total ? `Tüm kaynaklar · ${total} mevcut` : "Kaynak yok");
-}
-
-function syncFilters() {
-  const any = state.severities.size || state.sources.size;
-  $("clearFilters").hidden = !any;
-  $("severityNote").hidden = !state.severities.size;
-  renderSourceSummary();
-  renderPills();
-}
-
-function toggleSourcePanel(force) {
-  const btn = $("sourceToggle");
-  const panel = $("sourcePanel");
-  const open = force === undefined ? btn.getAttribute("aria-expanded") !== "true" : force;
-  btn.setAttribute("aria-expanded", String(open));
-  panel.hidden = !open;
-}
-
 /* ── Durum rozetleri ──────────────────────────────────────── */
 
-/** Çalışma zamanı durumunu okunur bir rozete çevirir.
- *  Model durumu tanılama modundan bağımsız olarak her zaman görünür. */
+/** Çalışma zamanı durumunu okunur bir rozete çevirir. */
 function runtimePill(rt) {
   if (!rt) return "";
   const label = {
@@ -728,55 +550,23 @@ function runtimePill(rt) {
   return `<span class="pill${cls}"><span class="dot"></span>${label}${queue}</span>`;
 }
 
-/** Başlık rozetleri.
+/** Başlıktaki iki rozet: chunk sayısı ve model durumu.
  *
- *  Normal modda yalnızca chunk sayısı, kaynak sayısı ve model durumu görünür.
- *  Eşik, top-k ve süreç kimliği teknik değerler: erişim kaybolmasın diye
- *  kaldırılmadılar, tanılama moduna taşındılar. */
+ *  Eşik, top-k, süreç kimliği ve model adları arayüzden çıkarıldı; hepsi
+ *  `/api/meta` ve `/api/runtime` üzerinden okunmaya devam ediyor. */
 function renderPills() {
   const m = state.meta;
   if (!m) return;
 
-  const pills = [
-    `<span class="pill"><span class="dot"></span>${m.chunks} chunk
-       <b>${m.sources.length} kaynak</b></span>`,
-  ];
+  const pills = [`<span class="pill"><span class="dot"></span>${m.chunks} chunk</span>`];
 
   const rt = runtimePill(state.runtime);
   if (rt) pills.push(rt);
 
-  if (state.diagnostics) {
-    pills.push(`<span class="pill mono">eşik <b>${m.min_score.toFixed(2)}</b></span>`);
-    pills.push(`<span class="pill mono">top-k <b>${m.top_k}</b></span>`);
-    if (state.runtime) {
-      pills.push(`<span class="pill mono">pid <b>${state.runtime.process_id}</b></span>`);
-    }
-  }
-
-  const active = state.severities.size + state.sources.size;
-  if (active) {
-    pills.push(`<span class="pill warn"><span class="dot"></span>${active} filtre etkin</span>`);
-  }
   if (!m.chunks) {
-    pills.push(`<span class="pill warn"><span class="dot"></span>veritabanı boş —
-      <b>python scripts/ingest_data.py</b></span>`);
+    pills.push(`<span class="pill warn"><span class="dot"></span>veritabanı boş</span>`);
   }
   $("statusPills").innerHTML = pills.join("");
-}
-
-/** Kenar çubuğu altındaki model künyesi. Süreç kimliği tanılamaya bağlı. */
-function renderModelInfo() {
-  const info = $("modelInfo");
-  if (!info || !state.meta) return;
-
-  const rows = [
-    `<span>chat · ${escapeHtml(state.meta.chat_model)}</span>`,
-    `<span>embed · ${escapeHtml(state.meta.embed_model)}</span>`,
-  ];
-  if (state.diagnostics && state.runtime) {
-    rows.push(`<span>sunucu · pid ${state.runtime.process_id}</span>`);
-  }
-  info.innerHTML = rows.join("");
 }
 
 /* ── Sunucu durumu ────────────────────────────────────────── */
@@ -796,7 +586,6 @@ async function loadRuntime() {
   }
   state.runtime = rt;
   renderPills();
-  renderModelInfo();
 
   clearTimeout(runtimePollTimer);
   if (rt.model_state === "loading" || rt.model_state === "not_loaded") {
@@ -812,28 +601,7 @@ async function loadMeta() {
     toast("Sunucuya ulaşılamadı.", true);
     return;
   }
-  const m = state.meta;
-
-  const sevBox = $("severityChips");
-  sevBox.innerHTML = "";
-  if (m.severities.length) {
-    m.severities.forEach((s) => sevBox.append(severityChip(s)));
-  } else {
-    sevBox.innerHTML = `<span class="chips-empty">severity bilgisi yok</span>`;
-  }
-
-  const srcBox = $("sourceChips");
-  srcBox.innerHTML = "";
-  if (m.sources.length) {
-    m.sources.forEach((s) => srcBox.append(sourceOption(s)));
-  } else {
-    srcBox.innerHTML = `<span class="chips-empty">kaynak yok</span>`;
-  }
-  syncSourceOptions();
-
-  renderSourceSummary();
   renderPills();
-  renderModelInfo();
   loadRuntime();
 }
 
@@ -872,59 +640,20 @@ async function uploadPdf(file) {
   }
 }
 
-/* ── Kenar çubuğu (dar ekran çekmecesi) ───────────────────── */
+/* ── Yükleme kutusu (başlıktaki açılır panel) ─────────────── */
 
-function openSidebar() {
-  $("sidebar").classList.add("open");
-  $("scrim").hidden = false;
-  $("menuBtn").setAttribute("aria-expanded", "true");
-  $("closeSidebarBtn").focus();
+function closeUploadPop() {
+  const pop = $("uploadPop");
+  if (pop.hidden) return;
+  pop.hidden = true;
+  $("uploadBtn").setAttribute("aria-expanded", "false");
 }
 
-function closeSidebar() {
-  const sidebar = $("sidebar");
-  if (!sidebar.classList.contains("open")) return;
-  sidebar.classList.remove("open");
-  $("scrim").hidden = true;
-  $("menuBtn").setAttribute("aria-expanded", "false");
-  $("menuBtn").focus();
-}
-
-/* ── Örnek soru açılır kutusu ─────────────────────────────── */
-
-function hideExamplePopover() {
-  $("examplePop").hidden = true;
-  $("showExamples").setAttribute("aria-expanded", "false");
-}
-
-function toggleExamplePopover() {
-  const pop = $("examplePop");
+function toggleUploadPop() {
+  const pop = $("uploadPop");
   const open = pop.hidden;
   pop.hidden = !open;
-  $("showExamples").setAttribute("aria-expanded", String(open));
-  if (open) {
-    closeSidebar();
-    pop.querySelector(".example").focus();
-  }
-}
-
-/** Giriş alanının üstündeki örnek soru kutusunu bir kez kurar. Sohbet
- *  başladıktan sonra örneklere dönmenin yolu bu; kenar çubuğu kalabalığı
- *  geri gelmiyor. */
-function buildExamplePopover() {
-  const pop = document.createElement("div");
-  pop.className = "example-pop";
-  pop.id = "examplePop";
-  pop.hidden = true;
-
-  const grid = document.createElement("div");
-  grid.className = "example-grid";
-  EXAMPLES.forEach((text) => grid.append(exampleCard(text)));
-
-  pop.append(grid);
-  $("composer").before(pop);
-  $("showExamples").setAttribute("aria-expanded", "false");
-  $("showExamples").setAttribute("aria-controls", "examplePop");
+  $("uploadBtn").setAttribute("aria-expanded", String(open));
 }
 
 /* ── Giriş alanı ──────────────────────────────────────────── */
@@ -940,7 +669,6 @@ function submit() {
   if (!q || state.busy) return;
   ta.value = "";
   autosize(ta);
-  hideExamplePopover();
   ask(q);
 }
 
@@ -966,6 +694,8 @@ function initComposer() {
 }
 
 function initUpload() {
+  $("uploadBtn").addEventListener("click", toggleUploadPop);
+
   $("fileInput").addEventListener("change", (e) => {
     uploadPdf(e.target.files[0]);
     e.target.value = "";
@@ -987,61 +717,34 @@ function initUpload() {
   dz.addEventListener("drop", (e) => uploadPdf(e.dataTransfer.files[0]));
 }
 
-function initFilters() {
-  $("sourceToggle").addEventListener("click", () => toggleSourcePanel());
-
-  $("selectAllSources").addEventListener("click", () => {
-    if (!state.meta) return;
-    state.meta.sources.forEach((s) => state.sources.add(s));
-    syncSourceOptions();
-    syncFilters();
-  });
-
-  $("clearSources").addEventListener("click", () => {
-    state.sources.clear();
-    syncSourceOptions();
-    syncFilters();
-  });
-
-  $("clearFilters").addEventListener("click", () => {
-    state.severities.clear();
-    state.sources.clear();
-    document.querySelectorAll(".chip").forEach((c) => c.setAttribute("aria-pressed", "false"));
-    syncSourceOptions();
-    syncFilters();
-  });
-}
-
 function initShell() {
   $("clearChat").addEventListener("click", () => {
+    // Üretim sürerken sıfırlama yok: akan cevap, artık geçmişte olmayan bir
+    // mesaja yazmaya devam ederdi.
     if (state.busy) return;
-    state.messages = [];
-    hideExamplePopover();
-    closeSidebar();
+    resetConversation(state);
+    closeUploadPop();
     renderThread();
   });
 
-  $("menuBtn").addEventListener("click", openSidebar);
-  $("closeSidebarBtn").addEventListener("click", closeSidebar);
-  $("scrim").addEventListener("click", closeSidebar);
-
   document.addEventListener("keydown", (e) => {
-    if (e.key !== "Escape") return;
-    if ($("sidebar").classList.contains("open")) closeSidebar();
-    else if (!$("examplePop").hidden) hideExamplePopover();
+    if (e.key === "Escape") closeUploadPop();
   });
 
-  $("showExamples").addEventListener("click", toggleExamplePopover);
+  // Panel dışına tıklamak da kapatır. Panelin kendisi ve onu açan düğme aynı
+  // `.pop-anchor` sarmalayıcısında durduğu için içeriye yapılan tıklamalar
+  // (dosya seçme, sürükle-bırak) paneli kapatmaz.
+  document.addEventListener("click", (e) => {
+    if (!e.target.closest(".pop-anchor")) closeUploadPop();
+  });
 }
 
 function init() {
   initTheme();
-  buildExamplePopover();
-  initDiagnostics();      // ilk renderThread() çağrısını da yapar
   initComposer();
   initUpload();
-  initFilters();
   initShell();
+  renderThread();
   loadMeta();
 }
 

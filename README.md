@@ -223,8 +223,9 @@ sqlite3 knowledge_base.db "SELECT source, COUNT(*) FROM chunks GROUP BY source O
 python -c "from src import knowledge_base as kb; c=kb.connect('knowledge_base.db'); print(kb.counts_by_source_type(c)); print(kb.counts_by_severity(c))"
 ```
 
-Arayüz de açılışta toplam chunk sayısını ve mevcut kaynak/severity filtrelerini
-`/api/meta` üzerinden gösteriyor.
+Arayüz de açılışta toplam chunk sayısını `/api/meta` üzerinden okuyup başlıkta
+gösteriyor. Aynı uç nokta kaynak ve severity listelerini döndürmeye devam ediyor;
+bu değerler artık arayüzde filtre denetimi olarak gösterilmiyor (bkz. "Arayüz").
 
 ### 7. Beklenen kurulum süresi
 
@@ -494,10 +495,11 @@ hiç girmedikleri için kayıtları boş kalır.
 
 Süreler `time.perf_counter()` ile ölçülür. Reddedilen sorularda ve iptal edilen
 isteklerde de metrik üretilir (iptalde SSE gönderilemediği için log'a yazılır).
-Arayüz bunları cevabın altında gösterir ve yanına istemci tarafı çizim süresini
-ekler — böylece "yavaşlık arayüzden mi geliyor" sorusu tahminle değil ölçümle
-cevaplanır (ölçüldü: taşıma yükü istek başına 3.3-31.6 ms, medyan 7.2 ms — toplam
-sürenin binde birinden azı).
+Ölçümler SSE'nin `metrics` olayında yayınlanmaya ve sunucu log'una tek satır
+olarak yazılmaya devam ediyor; arayüz artık bunları **göstermiyor** (bkz.
+"Arayüz"). "Yavaşlık arayüzden mi geliyor" sorusu bu kayıtlarla ölçülerek
+cevaplandı: taşıma yükü istek başına 3.3-31.6 ms, medyan 7.2 ms — toplam sürenin
+binde birinden azı.
 
 ### Tanılama ve ölçüm araçları
 
@@ -526,8 +528,12 @@ eşiği yoktur — donanım değişir; bunun yerine yapısal özellikler doğrul
 ### Metadata filtreleri
 
 Saf semantik arama "severity'si CRITICAL olanlar" gibi kategorik kısıtları uygulayamaz.
-Kenar çubuğundaki **Severity** ve **Kaynak** filtreleri, benzerlik hesabından önce aday
-kümesini daraltır.
+**Severity** ve **Kaynak** filtreleri, benzerlik hesabından önce aday kümesini daraltır.
+
+Bu yetenek retrieval katmanında duruyor ve `/api/ask` ile `/api/score` gövdesindeki
+`severities` / `sources` alanlarıyla kullanılabilir. Sadeleştirilen arayüzde filtre
+**denetimi** yok: alanlar boş gönderiliyor, yani web arayüzünden gelen sorgular tüm
+bilgi tabanına bakıyor. CLI ve API tarafında filtreleme aynen çalışıyor.
 
 ## Arayüz
 
@@ -556,19 +562,92 @@ biçimi elle çözülüyor.
 kilitler, tek bir soru tüm sunucuyu dondururdu. Uç noktalar bilinçli olarak `def`
 tanımlandı; FastAPI bunları thread havuzunda çalıştırır.
 
-**Yalnızca retrieval.** Ayarlardaki bu anahtar `/api/score` uç noktasını çağırır: LLM
-hiç çalıştırılmadan, sorgunun her chunk'a benzerlik skoru ve eşiği geçip geçmediği
-gösterilir (<1 sn). CLI'daki `/skor` komutunun karşılığıdır ve eşiğin nasıl çalıştığını
-demo sırasında göstermek için kullanışlıdır. **Tanılama modundan bağımsızdır** — biri
-açıkken diğeri kapalı olabilir.
+**Yalnızca retrieval.** `/api/score` uç noktası LLM'i hiç çalıştırmadan, sorgunun her
+chunk'a benzerlik skorunu ve eşiği geçip geçmediğini döndürür (<1 sn). CLI'daki `/skor`
+komutunun karşılığıdır ve eşiğin nasıl çalıştığını göstermek için kullanışlıdır. Uç
+nokta duruyor; sadeleştirmeyle birlikte web arayüzündeki anahtarı kaldırıldı — CLI'dan
+ya da doğrudan HTTP'den çağrılıyor:
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/api/score \
+  -H "Content-Type: application/json" \
+  -d "{\"question\": \"Apache zafiyetleri\"}"
+```
 
 **Eski Streamlit arayüzü** (`app.py`) silinmedi ama artık bakımı yapılmıyor ve
 `requirements.txt` içinde `streamlit` yok. Çalıştırmak istersen ayrıca kurman gerekir.
 
+### Sade düzen
+
+Arayüz tek sütuna indirildi: **başlık + tam genişlikte sohbet + altta sabit giriş
+alanı**. Kenar çubuğu (ve dar ekrandaki çekmece karşılığı) tümüyle kaldırıldı.
+
+Gerekçe: kenar çubuğundaki denetimlerin neredeyse tamamı geliştirme sırasında işe
+yarayan, günlük kullanımda hiç dokunulmayan şeylerdi — filtreler, tanılama anahtarı,
+yalnızca-retrieval anahtarı, üç seçenekli tema segmenti, model künyesi. Sürekli
+görünür durdukları için ekranın ~270 px'ini ve kullanıcının dikkatini alıyorlardı.
+Ürünün asıl işi tek bir şey: soru sor, kaynaklı cevap al.
+
+Başlıkta kalanlar:
+
+| Bölge | İçerik |
+|---|---|
+| Sol | ürün işareti ve adı |
+| Orta | chunk sayısı ve model durumu (iki kompakt rozet) |
+| Sağ | PDF ekle · yeni sohbet · tema (üç ikon düğme) |
+
+**Hiçbir sunucu yeteneği kaldırılmadı.** Kaldırılan her denetimin API karşılığı
+yerinde duruyor:
+
+| Kalkan denetim | Duran yetenek |
+|---|---|
+| Severity / kaynak filtreleri | `/api/ask` ve `/api/score` gövdesindeki `severities`, `sources` alanları; retrieval'daki metadata daraltması |
+| Yalnızca retrieval anahtarı | `POST /api/score` |
+| Tanılama modu (süre satırı, eşik, top-k, pid) | SSE `metrics` olayı, sunucu log satırı, `/api/meta`, `/api/runtime` |
+| Kenar çubuğu künyesi (model adları) | `/api/meta` içindeki `chat_model`, `embed_model` |
+
+`MIN_SCORE`, `TOP_K`, `HYBRID_BETA`, modeller, prompt'lar, retrieval, üretim, SSE ve
+veritabanı bu sadeleştirmede **değişmedi**; iş yalnızca `web/` altındaki üç dosyada.
+
+### "Yeni sohbet" oturumu da sıfırlar
+
+Başlıktaki **+** düğmesi yalnızca ekranı temizlemiyor: `state.sessionId` de
+yeniden üretiliyor (`resetConversation`, `web/app.js`).
+
+Neden önemli: sunucu son turun chunk'larını oturum kimliğine göre saklıyor
+(`_remember_chunks` / `_recall_chunks`) ve **belirsiz** bir takip sorusunda
+("bunları detaylandır") o chunk'lara dönüyor. Kimlik sabit kalsaydı, sohbet
+temizlendikten sonra sorulan ilk belirsiz soru önceki konuşmanın kayıtlarına
+bağlanabilirdi — kullanıcının ekranda göremediği bir bağlam sızıntısı.
+
+Kimlik üreten tek yer var (`newSessionId`): ilk açılış da sıfırlama da onu
+kullanıyor. `crypto.randomUUID` yalnızca güvenli bağlamlarda tanımlı olduğu için
+(uygulama LAN üzerinden düz `http://` ile açılabilir) yedek yol zaman damgasına
+rastgele bir sonek ekliyor; salt `Date.now()` olsaydı aynı milisaniyede iki kez
+tıklandığında sıfırlama sessizce etkisiz kalırdı. Davranış Node ile
+çalıştırılarak sınanıyor: `tests/test_web.py`.
+
+### Dar ekranda yükleme paneli
+
+PDF paneli masaüstünde düğmeye göre açılıyor (`position: absolute; right: 0`).
+Düğmenin sağında iki düğme daha durduğu için panelin sağ kenarı görünüm alanının
+94 px soluna düşüyor; 300 px'lik panel dar ekranda sol kenardan taşıyordu ve
+`body { overflow: hidden }` yüzünden taşan kısım kayboluyordu. Ölçüldü:
+
+| Genişlik | Eski panel sol kenarı | Yeni |
+|---|---|---|
+| 375 px | −19 px (kırpık) | 12 px |
+| 320 px | −66 px (kırpık) | 12 px |
+
+`max-width: 640px` altında panel bağlayıcıdan koparılıp görünüm alanına
+sabitleniyor: iki kenardan 12 px boşluk, genişliği kalan alan belirliyor, üst
+konumu `--header-h` değişkeninden geliyor ve kısa ekranda `overflow-y: auto` ile
+kaydırılabiliyor. **Masaüstü yerleşimi değişmedi.**
+
 ### Tema sistemi
 
 İki tema var ve ikisi de aynı anlamsal değişken kümesini doldurur
-(`--bg-page`, `--bg-sidebar`, `--bg-surface`, `--bg-elevated`, `--text-primary`,
+(`--bg-page`, `--bg-header`, `--bg-surface`, `--bg-elevated`, `--text-primary`,
 `--text-secondary`, `--border`, `--accent`, `--accent-hover`, `--success`,
 `--warning`, `--danger`, `--shadow` …). Renkler yalnızca `web/style.css` içindeki iki
 tema bloğunda tanımlıdır; gövdede sabit renk yoktur, dolayısıyla üçüncü bir tema
@@ -585,12 +664,16 @@ Açık temada vurgu bilinçli olarak koyulaştırıldı: parlak camgöbeği beya
 metin kontrastını taşımıyor.
 
 **Tercih nasıl saklanıyor.** Seçim `localStorage`'da `ui.theme` anahtarında tutulur ve
-üç değer alır: `light`, `dark`, `system`. Sayfa açılışında:
+iki değer alır: `light` veya `dark`. Sayfa açılışında:
 
-1. Kayıt varsa (`light`/`dark`) o uygulanır.
-2. Kayıt yoksa ya da `system` ise işletim sistemi tercihi
-   (`prefers-color-scheme`) kullanılır ve sistem teması değişirse arayüz **anında**
-   takip eder.
+1. Kayıt varsa o uygulanır.
+2. Kayıt yoksa işletim sistemi tercihi (`prefers-color-scheme`) **başlangıç değeri**
+   olarak okunur.
+
+Görünür bir "sistem" kipi yok. Üç seçenekli segment kaldırıldı: pratikte kullanıcı
+temasını bir kez seçiyor, üçüncü seçenek ayar panelini büyütmekten başka bir işe
+yaramıyordu. İşletim sistemi teması sonradan değişirse arayüz artık onu izlemez —
+kullanıcının açık seçimi kalıcıdır.
 
 **Yanıp sönme neden yok.** Temayı belirleyen küçük betik `index.html`'in `<head>`
 bölümünde, stil dosyası bağlantısından **önce** satır içi çalışır. Kök öğedeki
@@ -598,63 +681,53 @@ bölümünde, stil dosyası bağlantısından **önce** satır içi çalışır.
 yenilemede bir kare boyunca açık temayı görürdü. Betiğin harici dosyaya taşınması bu
 garantiyi bozar.
 
-Denetim iki yerde: kenar çubuğu ayarlarındaki üç seçenekli (Açık / Koyu / Sistem)
-segment ve başlıktaki hızlı geçiş düğmesi. İkisi aynı durumu paylaşır.
+Denetim tek yerde: başlıktaki güneş/ay düğmesi. Düğme o an görünen temanın tersine
+geçer ve seçimi hemen saklar.
 
-### Tanılama modu
+### Kaynak gösterimi
 
-Süre ölçümleri geliştirme için değerli ama normal kullanımda sohbeti boğuyordu. Artık
-ayrı bir anahtarın arkasında ve **varsayılan olarak kapalı**. Tercih `localStorage`'da
-`ui.diagnostics` anahtarında saklanır.
+Hangi kayıtların kullanıldığı bu projenin ana çıktılarından biri, bu yüzden kaynak
+listesi cevabın altında duruyor: kapalı başlayan bir açılır kutu ("N kaynak
+kullanıldı"), açılınca kaynak adı, chunk/CVE kimliği, severity etiketi ve benzerlik
+skoru. Kaynaklar mesaj nesnesinin *içinde* saklandığı için sohbet yeniden çizildiğinde
+de kaybolmuyorlar.
 
-| | Kapalı (varsayılan) | Açık |
-|---|---|---|
-| Cevap altındaki süre satırı | gizli | retrieval, sıra, ilk token, toplam, çizim, model yükleme |
-| Başlık rozetleri | chunk sayısı, kaynak sayısı, model durumu | + eşik, top-k, pid |
-| Kenar çubuğu künyesi | chat / embed modeli | + sunucu pid |
-
-Değerlerin hiçbiri kaldırılmadı, yalnızca görsel önceliği düştü. Tanılama **yalnızca
-gösterimi** değiştirir: sunucudan gelen ölçümler tarayıcıda yeniden hesaplanmaz, olduğu
-gibi yazılır. Model durumu (yükleniyor / hazır / hata) tanılamadan bağımsız olarak her
-zaman görünür.
-
-### Kaynak filtresi
-
-Bilgi tabanı 18 kaynak taşıyor; hepsini kalıcı olarak listelemek kenar çubuğunun
-yarısını yiyordu. Liste artık kapalı bir panelin arkasında ve üstünde tek satırlık bir
-özet var:
-
-- seçim yokken **"Tüm kaynaklar · 18 mevcut"**,
-- seçim varken **"3 kaynak seçili"**.
-
-Panel açıldığında **Tümünü seç** / **Seçimi temizle** eylemleri ve kaydırılabilir liste
-gelir. Uzun rapor adları kırpılmaz, satır sarılır — hangi raporun seçildiği
-okunamıyorsa filtre işe yaramaz. Seçili durum yalnızca renkle değil onay kutusu
-işaretiyle de anlatılır. Gönderilen istek gövdesi değişmedi: seçilenler yine
-`sources` alanında, severity'ler `severities` alanında gider.
-
-Severity filtreleri (CRITICAL / HIGH / MEDIUM) kenar çubuğunda doğrudan görünmeye
-devam ediyor: üç tane, kalabalık yapmıyorlar.
+Eşik çizgisi ve "eşik 0.40" alt satırı bu kutudan çıkarıldı — teknik bir kalibrasyon
+detayıydı. Eşiğin kendisi (`MIN_SCORE`) değişmedi ve `/api/meta` ile `/api/score`
+üzerinden okunmaya devam ediyor.
 
 ### Örnek sorular ve boş durum
 
-Örnek sorular kenar çubuğundan çıkarıldı. Sohbet boşken ana alanda dört kartlık bir
-karşılama ekranı olarak görünürler; ilk soru gönderilir gönderilmez kaybolur ve yerini
-mesaj geçmişi alır. Sohbet başladıktan sonra örneklere dönmek için ayarlardaki
-"Örnek soruları göster" giriş alanının üstünde geçici bir kutu açar — kenar çubuğuna
-kalıcı liste geri gelmez.
+Sohbet boşken ana alanda başlık, kısa bir açıklama ve dört örnek soru kartı görünür.
+İlk soru gönderilir gönderilmez bu ekran kaybolur ve yerini mesaj geçmişi alır.
+Örneklere dönmenin yolu başlıktaki **yeni sohbet** düğmesi: geçmişi temizler ve
+karşılama ekranını geri getirir. Örnek soruları ayrı bir kutuda tekrar açan ayar
+eylemi kaldırıldı.
+
+### PDF yükleme
+
+Sürükle-bırak alanı kenar çubuğundan başlıktaki küçük yükleme düğmesinin arkasına
+taşındı; düğme, dosya seçme ve sürükle-bırak destekleyen bir açılır panel açıyor.
+Panel <kbd>Esc</kbd> ile ya da dışına tıklanınca kapanır. Davranış aynı: dosya
+`/api/upload`'a gider, aynı belge (aynı SHA-256) ikinci kez yüklenirse chunk'lar
+tekrarlanmaz ve panel bunu "zaten bilgi tabanında — yeni chunk eklenmedi" diye
+açıkça söyler.
 
 ### Duyarlı düzen
 
 | Genişlik | Davranış |
 |---|---|
-| > 1080 px | 272 px kenar çubuğu, geniş sohbet alanı |
-| 861–1080 px | kenar çubuğu 256 px'e iner |
-| ≤ 860 px | kenar çubuğu çekmeceye dönüşür: menü düğmesi açar, perdeye tıklamak ve <kbd>Esc</kbd> kapatır, odak menü düğmesine geri döner |
-| ≤ 560 px | örnek kartlar ve kaynak satırları tek sütuna iner |
+| > 860 px | tam genişlikte sohbet, 46 rem okuma sütunu ortalanmış; örnek kartlar iki sütun |
+| ≤ 860 px | kenar boşlukları daralır, örnek kartlar tek sütuna iner |
+| ≤ 640 px | ürün adı ikona iner, durum rozetleri küçülür ve tek satırda kalır |
+| ≤ 560 px | kaynak satırları tek sütuna iner, bildirimler tam genişliğe yayılır |
 
-Yatay sayfa kaydırması hiçbir genişlikte oluşmaz. Animasyonlar küçük tutuldu ve
-`prefers-reduced-motion` açıkken tamamı devre dışı kalır.
+Giriş alanı her genişlikte altta sabit (`position: sticky`) ve ortalanmış kalır.
+Yatay sayfa kaydırması hiçbir genişlikte oluşmaz — `.app` ızgarasının sütunu
+`minmax(0, 1fr)` ile açıkça sınırlandırıldı; örtük `auto` sütun, başlığın
+min-content genişliğine göre büyüyüp 375 px'de 22 px taşmaya yol açıyordu.
+Animasyonlar küçük tutuldu ve `prefers-reduced-motion` açıkken tamamı devre dışı
+kalır.
 
 ## Değerlendirme
 

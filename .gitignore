@@ -11,6 +11,9 @@ pip-delete-this-directory.txt
 .pytest_cache/
 .ipynb_checkpoints
 
+# Git Bash / Cygwin çökme dökümleri (ör. bash.exe.stackdump)
+*.stackdump
+
 # Yerel yapılandırma
 .env
 
