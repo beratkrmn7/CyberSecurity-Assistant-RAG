@@ -1,12 +1,28 @@
 # Siber Güvenlik Asistanı (Local RAG)
 
 Yerel bir LLM ve RAG (Retrieval-Augmented Generation) mimarisi kullanan siber güvenlik
-asistanı. NVD'den çekilen CVE kayıtlarını ve `data/reports/` klasörüne eklenen APT /
-Siber Tehdit İstihbarat (CTI) raporlarını sorgulayabilir.
+asistanı. Dört kaynağı tek bir bilgi tabanında sorgulayabilir: **NVD** CVE kayıtları,
+**CISA KEV** kataloğu (vahşi doğada istismar edildiği doğrulanmış zafiyetler),
+**MITRE ATT&CK** (tehdit grupları, teknikler, yazılımlar, kampanyalar) ve
+`data/reports/` klasörüne eklenen APT / Siber Tehdit İstihbarat (CTI) **PDF raporları**.
+Cevapların altında hangi kayıtların kullanıldığı skorlarıyla birlikte listelenir.
 
-Sorgu anında **hiçbir ağ çağrısı yapılmaz**: embedding üretimi, vektör arama ve cevap
-üretimi tamamen cihaz üzerinde, Microsoft Foundry Local ile çalışır. (Tek istisna
-`scripts/fetch_nvd.py` — CVE verisini toplayan, tek seferlik bir *build* adımı.)
+**Sorgu anında hiçbir ağ çağrısı yapılmaz**: embedding üretimi, vektör arama ve cevap
+üretimi tamamen cihaz üzerinde, Microsoft Foundry Local ile çalışır.
+
+**Kurulum çevrimdışı değildir.** Uygulamayı ilk kez ayağa kaldırmak internet gerektirir
+ve bu adımlar tek seferliktir:
+
+| Adım | İnternet | Ne indirir |
+|---|---|---|
+| `pip install -r requirements.txt` | gerekir | Python bağımlılıkları |
+| `scripts/download_models.py` | gerekir | Foundry Local modelleri (~3.2 GB) |
+| `scripts/fetch_nvd.py` · `fetch_cisa_kev.py` · `fetch_mitre_attack.py` · `download_public_reports.py` | gerekir | NVD, KEV, ATT&CK ve PDF raporlar |
+| `scripts/ingest_data.py` | **gerekmez** | — (yerel modelle vektörleme) |
+| Uygulamayı çalıştırmak ve soru sormak | **gerekmez** | — |
+
+Yani "yerel" iddiası *sorgu yolu* için geçerlidir: veri ve modeller bir kez indikten
+sonra ne soru, ne bağlam, ne de cevap cihazdan çıkar.
 
 Microsoft Yaz Stajı "Foundry Local ile Yerel RAG Uygulaması" projesi kapsamında
 geliştirilmektedir.
@@ -71,11 +87,11 @@ ve oluştuğunda `scripts/doctor.py` bunu süreç listesinde gösteriyor.
 |---|---|
 | On-device LLM runtime | Microsoft Foundry Local SDK |
 | Chat modeli | `qwen3-4b` (2763 MB, ONNX, CPU) — dört aday arasından ölçümle seçildi |
-| Embedding modeli | `qwen3-embedding-0.6b-generic-cpu` (495 MB, ONNX, CPU, 1024 boyut) |
+| Embedding modeli | `qwen3-embedding-0.6b` (495 MB, ONNX, CPU, 1024 boyut) |
 | Vektör deposu | SQLite (embedding'ler JSON string olarak) |
 | Benzerlik hesabı | NumPy (normalize edilmiş vektörlerde iç çarpım) |
 | Retrieval | Hibrit: kosinüs + IDF ağırlıklı sözcüksel kapsama |
-| Test | pytest (221 test; 197'si model gerektirmiyor, model/db gerektirenler işaretli) |
+| Test | pytest (448 test; 424'ü model gerektirmiyor, model/db gerektirenler işaretli) |
 | Web sunucusu | FastAPI + Uvicorn |
 | Web arayüzü | Bağımlılıksız HTML/CSS/JS (framework yok) |
 | Cevap akışı | Server-Sent Events |
@@ -100,10 +116,17 @@ pip install -r requirements.txt
 copy .env.example .env         # Linux/macOS: cp .env.example .env
 ```
 
-### 1. Modelleri indir (~2.3 GB, tek seferlik)
+### 1. Modelleri indir (~3.2 GB, tek seferlik)
 
 ```bash
 python scripts/download_models.py
+```
+
+İki model iner: `qwen3-4b` (2763 MB, sohbet) ve `qwen3-embedding-0.6b` (495 MB,
+embedding). Katalogdaki boyutları ve neyin zaten diskte olduğunu görmek için:
+
+```bash
+python scripts/download_models.py --list
 ```
 
 Bu adımı atlarsan modeller ilk soruda otomatik iner, ama indirme yarımken soru sorarsan
@@ -113,8 +136,14 @@ altına kaydedilir (yol `.env` içindeki `APP_NAME`'den türetilir).
 ### 2. Bilgi tabanını kur (tek komut)
 
 ```bash
-python scripts/build_knowledge_base.py \
-    --fetch-nvd --fetch-kev --fetch-attack --download-reports --reset
+python scripts/build_knowledge_base.py --fetch-all --reset
+```
+
+`--fetch-all`, dört indirme adımının kısayolu. Tek tek seçmek istersen (tek satırda —
+ters bölü ile satır bölme PowerShell'de çalışmaz):
+
+```bash
+python scripts/build_knowledge_base.py --fetch-nvd --fetch-kev --fetch-attack --download-reports --reset
 ```
 
 Bu komut dört kaynağı indirir, chunk'lara çevirir, vektörler ve veritabanını kurar.
@@ -146,9 +175,24 @@ python scripts/ingest_data.py --dry-run
 | [MITRE ATT&CK](https://attack.mitre.org/) (Enterprise STIX) | `mitre-attack-group`, `-technique`, `-software`, `-campaign`, `-relationship` | `mitre-attack` | Tehdit grupları, teknikler ve alt teknikler, yazılım/zararlı, kampanyalar, grup → teknik ve grup → yazılım ilişkileri |
 | Kamuya açık CTI raporları | PDF dosya adı | `report-pdf` | CISA/NSA/FBI ortak danışma belgeleri, FBI IC3 raporları, Google Threat Analysis Group zero-day incelemesi |
 
-Varsayılan hacim: 300 CRITICAL + 500 HIGH + 300 MEDIUM CVE (son 24 ay), 400 KEV
-kaydı, ~750 ATT&CK chunk'ı ve 10 PDF rapor — toplam **~2.800 chunk**. LOW
+Varsayılan hacim (`scripts/fetch_nvd.py` ve `fetch_cisa_kev.py` içindeki sabitlerden):
+300 CRITICAL + 500 HIGH + 300 MEDIUM CVE (son 24 ay), 400 KEV kaydı, tüm ATT&CK
+Enterprise paketi ve `download_public_reports.py` listesindeki 10 PDF rapor. LOW
 severity varsayılan olarak çekilmiyor.
+
+Bu ayarlarla üretilen bir kurulumda ölçülen dağılım (`sqlite3 knowledge_base.db
+"SELECT source_type, COUNT(*) FROM chunks GROUP BY source_type"`):
+
+| `source_type` | Chunk |
+|---|---|
+| `nvd-cve` | 1.100 |
+| `mitre-attack` | 749 |
+| `report-pdf` | 622 |
+| `cisa-kev` | 400 |
+| **Toplam** | **2.871** |
+
+ATT&CK ve PDF sayıları kaynağın o günkü içeriğine bağlı olduğu için başka bir tarihte
+kurulan bilgi tabanı birebir aynı sayıyı vermez.
 
 > NVD taraması son 24 aylık yayın penceresini **en yeniden eskiye** doğru tarar ve
 > hedef sayıya ulaşınca durur. Yani varsayılan ayarlarla kayıtlar pencerenin en
@@ -237,7 +281,7 @@ bu değerler artık arayüzde filtre denetimi olarak gösterilmiyor (bkz. "Aray�
 | CISA KEV indirme | ~5 sn |
 | MITRE ATT&CK indirme (~53 MB STIX) | ~1-2 dk |
 | 10 PDF raporun indirilmesi | ~1 dk |
-| **Vektörleme (~2.800 chunk)** | **~60-75 dk** |
+| **Vektörleme (~2.870 chunk)** | **~60-75 dk** |
 | Değişmemiş veriyle ikinci ingest | ~1 dk (embedding hesaplanmaz) |
 
 Süreyi domine eden adım vektörleme. Artımlı mod bunu tekrar ödetmez: var olan
@@ -563,7 +607,8 @@ kilitler, tek bir soru tüm sunucuyu dondururdu. Uç noktalar bilinçli olarak `
 tanımlandı; FastAPI bunları thread havuzunda çalıştırır.
 
 **Yalnızca retrieval.** `/api/score` uç noktası LLM'i hiç çalıştırmadan, sorgunun her
-chunk'a benzerlik skorunu ve eşiği geçip geçmediğini döndürür (<1 sn). CLI'daki `/skor`
+chunk'a benzerlik skorunu ve eşiği geçip geçmediğini döndürür — yani üretim süresini
+hiç ödemez, yalnızca embedding + tarama maliyeti kadar sürer. CLI'daki `/skor`
 komutunun karşılığıdır ve eşiğin nasıl çalıştığını göstermek için kullanışlıdır. Uç
 nokta duruyor; sadeleştirmeyle birlikte web arayüzündeki anahtarı kaldırıldı — CLI'dan
 ya da doğrudan HTTP'den çağrılıyor:
@@ -574,8 +619,22 @@ curl -s -X POST http://127.0.0.1:8000/api/score \
   -d "{\"question\": \"Apache zafiyetleri\"}"
 ```
 
-**Eski Streamlit arayüzü** (`app.py`) silinmedi ama artık bakımı yapılmıyor ve
-`requirements.txt` içinde `streamlit` yok. Çalıştırmak istersen ayrıca kurman gerekir.
+### `app.py` — legacy, çalıştırmayın
+
+`app.py` projenin ilk (Streamlit) arayüzüdür. **Bakımı yapılmıyor ve desteklenen
+çalıştırma yolu değildir.** Depoda yalnızca geçmiş kayıt olarak duruyor:
+
+- `requirements.txt` içinde `streamlit` **yok** — `pip install -r requirements.txt`
+  sonrası doğrudan çalışmaz, ayrıca kurulması gerekir;
+- kendi model kopyasını kendi sürecinde yükler, yani sunucunun tek-kopya garantisinin
+  dışında kalır;
+- yeni arayüz özelliklerini (SSE metrikleri, tema, oturum sıfırlama, kaynak kutusu)
+  içermez.
+
+CI'da yalnızca `python -m compileall .` ile derlenebilirliği kontrol ediliyor; hiçbir
+testi yok. Desteklenen iki arayüz **web** (`scripts/run_app.py`) ve **CLI**
+(`cli_app.py`). Silinip silinmeyeceğine karar verilmedi
+([`docs/CALISMA-NOTLARI.md`](docs/CALISMA-NOTLARI.md), S4).
 
 ### Sade düzen
 
@@ -731,7 +790,25 @@ kalır.
 
 ## Değerlendirme
 
-### Retrieval kapısının kalibrasyonu
+> **Bu bölümdeki ölçümler tarihseldir.** Hepsi 2026-07-27'de, bilgi tabanı
+> genişletilmeden **önce** (commit `f63d30d`, 2026-07-28) alındı — yani o günkü
+> küçük, yalnızca NVD + birkaç PDF içeren veritabanına karşı. Bugünkü varsayılan
+> kurulum ~2.870 chunk içeriyor ve **bu ölçümler güncel korpusta tekrarlanmadı.**
+>
+> Neyin hâlâ geçerli olduğu ile neyin yeniden ölçülmesi gerektiği farklı:
+>
+> - **Kalıcı olan** — hangi *sinyalin* grupları ayırdığına dair bulgular (saf kosinüs
+>   yetmiyor, z-skoru çürüdü, içerik kelimesi sayısı içeriksiz sorguları tam ayırıyor,
+>   sözcüksel örtüşme yanlış alarm üretmiyor). Bunlar sinyalin doğası hakkında.
+> - **Yeniden ölçülmesi gereken** — mutlak skorlar, seçilen `MIN_SCORE` / `HYBRID_BETA`
+>   değerleri ve hata sayıları. Eşik korpus büyüklüğüne duyarlıdır.
+>
+> Güncel korpus için yeniden kalibrasyon: `python scripts/eval_hybrid.py`.
+> Kaynak kategorisi bazlı retrieval ölçümü için `scripts/eval_knowledge_retrieval.py`
+> var, ama **çıktısı depoya işlenmedi**; bu README güncel korpus için bir retrieval
+> başarı oranı iddia etmiyor.
+
+### Retrieval kapısının kalibrasyonu (2026-07-27, genişletme öncesi)
 
 Kapı iki farklı hata türüne karşı savunma yapmak zorunda ve bunlar **aynı araçla**
 çözülmüyor. Ölçüm 29 soruluk etiketli bir probe setiyle yapıldı (`scripts/eval_retrieval.py`):
@@ -744,7 +821,7 @@ Kapı iki farklı hata türüne karşı savunma yapmak zorunda ve bunlar **aynı
 
 #### Bulgu 1: Saf kosinüs bu üç grubu ayıramıyor
 
-76 chunk'lık veritabanına karşı, en yüksek kosinüs benzerliği:
+O günkü 76 chunk'lık veritabanına karşı, en yüksek kosinüs benzerliği:
 
 | Grup | En düşük | En yüksek |
 |---|---|---|
@@ -854,7 +931,7 @@ python scripts/eval_retrieval.py    # hangi sinyal ayırıyor?
 python scripts/eval_hybrid.py       # beta ve eşik ızgarası
 ```
 
-Tek bir sorguyu incelemek için arayüzdeki "Yalnızca retrieval" anahtarı ya da:
+Tek bir sorguyu incelemek için CLI'daki `/skor` komutu:
 
 ```
 python cli_app.py
@@ -862,6 +939,8 @@ Soru: /skor Lazarus grubu hangi teknikleri kullanıyor?
 ```
 
 Bu komut LLM'i çağırmadan skorları ve hangi parçaların eşiği geçtiğini gösterir.
+Aynı bilgi `POST /api/score` üzerinden HTTP'den de alınabilir. (Web arayüzünde bunun
+bir anahtarı **yok** — sadeleştirmede kaldırıldı, bkz. "Arayüz".)
 
 ### Tekrar (repetition) sorunu
 
@@ -873,7 +952,9 @@ Model, aynı cümleyi token limiti dolana kadar tekrarlıyordu. Sırasıyla üç
 kötüleştirdi. Varsayılan olarak kapalı, `.env` üzerinden açılabilir.
 
 **2. Üretim payını kısmak — kısmen işe yaradı.** Döngü ölçütü: bir 3-gram'ın 5+ kez
-tekrarlanması.
+tekrarlanması. Bu ölçüm **`qwen2.5-1.5b` üzerinde** yapıldı ve o zamanki `TOP_K=3`
+tercihinin gerekçesiydi; `qwen3-4b`'de tekrar eğilimi düşük olduğu için gerekçe
+düştü ve varsayılan `TOP_K=2` oldu (bkz. "TOP_K ile prompt kısaltma"):
 
 | Konfigürasyon | Felaket döngü | distinct-3 | En kötü tekrar |
 |---|---|---|---|
@@ -933,9 +1014,14 @@ Dört model aynı RAG bağlamı üzerinde karşılaştırıldı (`scripts/eval_m
 Prompt'lar birebir aynı gönderildi, retrieval bir kez yapıldı; ölçülen tek değişken üretim.
 Tam çıktılar: [`docs/model-comparison.md`](docs/model-comparison.md).
 
+> **Tarihsel deney.** Bu koşum `qwen2.5-1.5b` hâlâ varsayılanken, `TOP_K=3` ile ve
+> bilgi tabanı genişletilmeden önce yapıldı. Kararın *sonucu* güncel: bugünün
+> varsayılanı `qwen3-4b` + `TOP_K=2` (`.env.example`, `src/rag_core.py`).
+> Aşağıdaki süreler o günkü ayarlara aittir, güncel yapılandırmanın ölçümü değildir.
+
 | Model | Boyut | Ort. süre | İlk token | Ort. uzunluk | distinct-3 | Kırpılan |
 |---|---|---|---|---|---|---|
-| `qwen2.5-1.5b` (mevcut) | 1842 MB | **8.9 sn** | **5.3 sn** | 379 kr | 0.959 | 1/5 |
+| `qwen2.5-1.5b` (koşum sırasındaki varsayılan) | 1842 MB | **8.9 sn** | **5.3 sn** | 379 kr | 0.959 | 1/5 |
 | `qwen3-1.7b` | 1355 MB | 16.0 sn | 8.5 sn | 365 kr | **0.735** | 1/5 |
 | `phi-3.5-mini` | 2648 MB | 39.3 sn | 19.9 sn | 523 kr | 0.852 | 1/5 |
 | `qwen3-4b` | 2763 MB | 33.0 sn | 23.3 sn | **217 kr** | 0.955 | **0/5** |
@@ -988,6 +1074,10 @@ Sonuç: **qwen3-4b bu donanımda ~32 saniyedir ve ayarla düşmüyor.** Seçim g
 kalite/gecikme takası; ara yol yok.
 
 #### Seçilen: `qwen3-4b` + `TOP_K=2`
+
+Bu, **bugünkü varsayılan yapılandırmadır** — `src/rag_core.py` içindeki değerler ve
+`.env.example` bunu yansıtır. Yukarıdaki tablolarda geçen `TOP_K=3` ve `qwen2.5-1.5b`
+karşılaştırma koşumlarına aittir, güncel ayar değildir.
 
 Kalite tarafı seçildi. Gerekçe: bu bir siber güvenlik asistanı ve *"manipülasyon via
 sosyal engeller"* gibi bir cevap, kullanıcının okuyup güvenemeyeceği bir çıktı — hızlı
@@ -1046,6 +1136,12 @@ bu PR'da **değiştirilmedi**; GPU/NPU hızlandırma iddiasında da bulunmuyoruz
 
 **Soğuk ve ısınmış istek farklı şeylerdir.** Ölçülen değerler
 ([`docs/benchmarks/`](docs/benchmarks/), `qwen3-4b`, `TOP_K=2`):
+
+> **Tarih: 2026-07-27.** Bu iki koşum bilgi tabanı genişletilmeden **önce** alındı.
+> Üretim süreleri (ilk token, tam cevap) korpus büyüklüğünden bağımsızdır — prompt'a
+> yalnızca `TOP_K` kadar chunk giriyor — dolayısıyla hâlâ temsil edici. Ama
+> **"Embedding + vektör arama" satırı 76 chunk'lık bir veritabanına aittir**; bugünkü
+> ~2.870 chunk'ta yeniden ölçülmedi. Güncel sayı için `python scripts/benchmark_latency.py`.
 
 Isınmış satırlar iki koşumdaki **sekiz** ısınmış isteğin tamamından (`warm-1`,
 `warm-2`, `repeat`, `follow-up` × 2 koşum) hesaplandı — en iyi tek sonuç değil:
@@ -1131,12 +1227,23 @@ Testler `server` modülünü import ederken model yüklemez: `tests/conftest.py`
 
 Testler çalışma maliyetine göre işaretlenir. `@pytest.mark.db` dolu bir veritabanı,
 `@pytest.mark.model` ise indirilmiş Foundry Local modelleri ister; koşul sağlanmıyorsa
-test **atlanır, başarısız olmaz**. Böylece 2.3 GB'lık modeli indirmemiş biri de birim
-testlerini çalıştırabilir.
+test **atlanır, başarısız olmaz**. Böylece ~3.2 GB'lık modelleri indirmemiş biri de
+birim testlerini çalıştırabilir.
+
+Güncel toplam (`pytest --collect-only -q`):
+
+| Küme | Test |
+|---|---|
+| Tümü | **448** |
+| `-m "not model"` (CI'nin koştuğu küme) | 424 |
+| `@pytest.mark.model` | 24 |
+| `@pytest.mark.db` | 33 — 24'ü aynı zamanda `model` işaretli, 9'u yalnızca `db` |
 
 | Dosya | Kapsam | Model gerekir mi |
 |---|---|---|
 | `tests/test_text.py` | İçerik kelimesi tespiti, zamir tespiti, sorgu genişletme, `RepetitionGuard`, akış toplama | Hayır |
+| `tests/test_chunking.py` | Kelime *ve* karakter sınırının birlikte uygulanması, noktalama içermeyen dev "cümlenin" (IOC/hash tabloları) bölünmesi, kesmenin sözcük sınırında yapılması | Hayır |
+| `tests/test_ui.py` | Arayüz iskeletinin sözleşmesi: hangi denetimlerin var **ve yok** olduğu (kaldırılan filtre/tanılama/yalnızca-retrieval anahtarlarının geri sızmaması), sunucu yeteneklerinin durduğu | Hayır |
 | `tests/test_runtime.py` | Eşzamanlı ilk istekte tek yükleme, hata/yeniden deneme durumları, üretim kapısı, sıra süresi, kilit bırakma | Hayır (sahte yükleyici) |
 | `tests/test_cli.py` | SSE çözümleme (bayt bayt bölünmüş akış dahil), istek gövdesi, red/hata yolları, CLI'ın SDK import etmediği | Hayır (sahte istemci) |
 | `tests/test_api.py` | HTTP sözleşmesi, SSE aşama sırası, `request_id`, metrik alanları, üretim hatası akışı, hata metninin yol sızdırmaması, çevrimdışı varlık denetimi, dosya adı temizleme | Hayır (sahte çalışma zamanı) |
@@ -1163,9 +1270,10 @@ pytest -m "not model"
 
 | Küme | CI | Yerel |
 |---|---|---|
-| Model gerektirmeyen testler (314) | ✅ koşar | ✅ |
-| `@pytest.mark.db` testleri (33) | ⏭️ atlanır — `knowledge_base.db` depoda yok (`.gitignore`) | ✅ veritabanı üretilmişse |
-| `@pytest.mark.model` testleri (24) | ❌ hiç koşmaz — ~3.3 GB model indirmek gerekirdi | ✅ modeller kuruluysa |
+| Model gerektirmeyen testler (424) | ✅ koşar | ✅ |
+| Yalnızca `@pytest.mark.db` işaretli testler (9) | ⏭️ toplanır ama atlanır — `knowledge_base.db` depoda yok (`.gitignore`) | ✅ veritabanı üretilmişse |
+| `@pytest.mark.model` testleri (24, hepsi aynı zamanda `db`) | ❌ hiç koşmaz — `-m "not model"` bunları toplama dışı bırakır; koşsalardı ~3.2 GB model indirmek gerekirdi | ✅ modeller kuruluysa |
+| `tests/test_web.py` (13) — `buildHistory` / oturum kimliği, Node ile koşar | ✅ runner'da Node kurulu | ⏭️ Node yoksa atlanır |
 
 Yani yeşil bir CI rozeti **"modeller de test edildi" anlamına gelmez**: retrieval
 kalitesi, cevap üretimi ve gecikme ölçümleri yalnızca yerelde, `pytest` (işaretsiz)
@@ -1177,21 +1285,64 @@ yalnızca SDK'yı indirir, **model indirmez**.
 cevaplanabilir sorular, cevaplanamaz sorular ve uç durumlar (boş sorgu, konu belirtmeyen
 sorgu) ayrı ayrı doğrulanıyor. Testler LLM'i **çağırmaz** — cevabın üretilip
 üretilmeyeceğine `prepare_query()` retrieval aşamasında karar verdiği için kapıyı sınamak
-12 saniyelik üretimi beklemeyi gerektirmiyor. Tüm set ~25 saniyede koşuyor.
+üretimi beklemeyi gerektirmiyor. Yine de embedding modelini yüklediği için bu dosya
+işaretsiz kümedeki testlerden belirgin şekilde yavaştır.
 
 Ölçüm betikleri testlerden ayrı durur; bunlar bir kararı *vermek* için çalıştırılır,
 regresyonu yakalamak için değil:
 
 | Betik | Ne yapar |
 |---|---|
-| `scripts/eval_retrieval.py` | Etiketli probe setinde aday sinyalleri (ham skor, z, içerik, marj) karşılaştırır |
+| `scripts/eval_retrieval.py` | 29 soruluk etiketli probe setinde aday sinyalleri (ham skor, z, içerik, marj) karşılaştırır |
+| `scripts/eval_knowledge_retrieval.py` | Kaynak kategorisi bazlı retrieval ölçümü: her sorunun beklenen kaynak türüne (NVD / KEV / ATT&CK / rapor) düşüp düşmediğini, uygulamanın gerçek `TOP_K` ve `MIN_SCORE` değerleriyle sınar. **Çıktısı depoya işlenmedi.** |
 | `scripts/eval_hybrid.py` | `beta` × `eşik` ızgarasını tarayıp en az hatalı konfigürasyonu bulur |
 | `scripts/eval_models.py` | Farklı sohbet modellerini aynı RAG bağlamında karşılaştırır |
 
+## Güvenlik ve gizlilik
+
+**Bu uygulama tek kullanıcılık, yerel bir araç olarak tasarlandı ve öyle
+çalıştırılmalıdır.** Aşağıdakiler eksiklik değil, kapsam kararıdır — ama bilinmeden
+ağa açılırsa gerçek bir risk olurlar.
+
+| Konu | Durum |
+|---|---|
+| Bağlantı adresi | `scripts/run_app.py` varsayılan olarak **`127.0.0.1:8000`** — yalnızca yerel makine |
+| Kimlik doğrulama | **Yok.** Ne oturum, ne API anahtarı, ne parola. Sunucuya erişebilen herkes soru sorabilir, PDF yükleyebilir ve bilgi tabanını okuyabilir |
+| Yetkilendirme / roller | Yok |
+| HTTPS | Yok — düz `http://` |
+| CORS | Yapılandırılmadı |
+| Hız sınırı (rate limit) | Yok; üretim sırası da sınırsız |
+| Veri gizliliği | Sorular, bağlam ve cevaplar cihazdan **çıkmaz**; harici LLM/telemetri çağrısı yok |
+| Sır yönetimi | Tek sır `NVD_API_KEY`, `.env` üzerinden okunur; `.env` gitignore kapsamında ve `scripts/doctor.py` çıktısında maskelenir |
+
+`--host 0.0.0.0` ile LAN'a açmak **kimlik doğrulaması olmayan bir uç noktayı ağa
+koymak** demektir. Gerekiyorsa önüne kimlik doğrulama yapan bir ters vekil (reverse
+proxy) koyun.
+
+Uygulanmış olan savunmalar (hepsi `tests/test_api.py` ile sabitlenmiş):
+
+- **Dizin geçişi**: yüklenen dosya adı `_safe_pdf_name()` ile temizlenir; ayırıcılar
+  elle atılır (`os.path.basename` tek başına yetmiyor — Windows'ta `\` ayırıcı, POSIX'te
+  normal karakter), uzantı `.pdf` değilse istek reddedilir.
+- **Hata metni sızıntısı**: model yükleme hatalarında ham SDK metni dışarı verilmez
+  (kurulum dizini / kullanıcı adı içerebiliyor); dışarıya sabit `MODEL_LOAD_FAILED`
+  kodu gider, gerçek istisna yalnızca sunucu log'una yazılır.
+- **Çevrimdışı varlıklar**: arayüz hiçbir CDN'e istek atmaz; test bunu doğruluyor.
+
 ## Bilinen sınırlamalar
 
+- **Kimlik doğrulama yok** (yukarıya bakın). Yalnızca localhost için tasarlandı.
+- **Yükleme boyutu sınırsız**: `POST /api/upload` dosyayı tamamen belleğe okuyup diske
+  yazar; **boyut sınırı yok**. (Testlerdeki 30 MB sınırı `scripts/download_public_reports.py`
+  içindeki *indirici* için geçerlidir, yükleme uç noktası için değil.)
+- **Prompt injection koruması yok**: bilgi tabanına giren PDF'ler ve CVE açıklamaları
+  modele bağlam olarak veriliyor. Kötü niyetli bir belgeye gömülmüş talimatın system
+  prompt'u geçersiz kılmasına karşı bir savunma **uygulanmadı**. Bilgi tabanına yalnızca
+  güvendiğiniz belgeleri ekleyin.
 - **Arama O(N)**: hem vektörler hem sözcüksel indeks RAM'e alınıp her sorguda taranır.
-  Mevcut ölçekte (76 chunk) milisaniyeler sürüyor, ama on binlerce chunk için gerçek bir
+  Bilgi tabanı 76'dan ~2.870 chunk'a çıktı ve **retrieval süresi bu ölçekte yeniden
+  ölçülmedi** (`docs/benchmarks/` altındaki ~1 sn'lik değerler genişletme öncesine ait).
+  Tarama maliyeti chunk sayısıyla doğrusal büyür; on binlerce chunk için gerçek bir
   vektör veritabanı ve ters indeks (inverted index) gerekir.
 - **Sayısal sorgular desteklenmiyor**: "CVSS skoru 9 üzeri" gibi aralık sorguları
   çalışmaz. Filtreleme yalnızca kategorik (severity, kaynak) düzeyde.
@@ -1247,7 +1398,7 @@ regresyonu yakalamak için değil:
 │   ├── style.css             # Tema ve düzen
 │   └── app.js                # SSE tüketimi, aşama göstergesi, süre özeti
 ├── cli_app.py                # Terminal arayüzü (varsayılan: sunucuya bağlanır)
-├── app.py                    # Eski Streamlit arayüzü (bırakıldı, bkz. aşağıda)
+├── app.py                    # LEGACY Streamlit arayüzü — bakımsız, desteklenmiyor
 ├── src/
 │   ├── rag_core.py           # Retrieval + generation (arayüzden bağımsız)
 │   ├── foundry_runtime.py    # Model yaşam döngüsü + üretim kapısı (tek sahip)
@@ -1271,18 +1422,25 @@ regresyonu yakalamak için değil:
 │   ├── eval_hybrid.py        # Hibrit skorun beta/eşik ızgarasını tarar
 │   └── eval_models.py        # Sohbet modellerini aynı bağlamda karşılaştırır
 ├── docs/
+│   ├── CALISMA-NOTLARI.md    # Oturum notları: kararlar, açık sorunlar, çürüyen hipotezler
 │   ├── performance-investigation.md  # Gecikme incelemesi (kök neden + önce/sonra)
 │   ├── benchmarks/           # benchmark_latency.py çıktıları (JSON + Markdown)
-│   └── model-comparison.md   # eval_models.py çıktısı
+│   ├── model-comparison.md   # eval_models.py çıktısı (TOP_K=3 koşumu)
+│   └── model-comparison-topk2.md   # aynı karşılaştırma, TOP_K=2
 ├── tests/
 │   ├── conftest.py           # db / model işaretleri ve atlama mantığı
 │   ├── fixtures/
 │   │   └── sample-report.pdf # 963 baytlık sentetik PDF (chunk + hash testleri)
 │   ├── test_text.py          # Saf metin fonksiyonları
+│   ├── test_chunking.py      # Kelime + karakter sınırı, dev "cümle" bölme
 │   ├── test_retrieval.py     # Kapı kararlarının fonksiyonel tablosu
 │   ├── test_runtime.py       # Eşzamanlılık: tek yükleme, üretim kapısı
+│   ├── test_generation.py    # Üretim hatasının tipli yükselmesi
 │   ├── test_cli.py           # CLI SSE çözümleme ve istek gövdesi
 │   ├── test_api.py           # HTTP sözleşmesi, SSE akışı, metrikler, güvenlik
+│   ├── test_ui.py            # Arayüz iskeleti: hangi denetim var, hangisi yok
+│   ├── test_web.py           # Gönderilen sohbet geçmişi + oturum sıfırlama (Node)
+│   ├── test_launcher.py      # run_app.py her zaman workers=1, reload=False
 │   ├── test_knowledge_base.py# Şema göçü, tekilleştirme, yedek/sıfırlama
 │   ├── test_fetchers.py      # NVD sayfalama/pencere, KEV, ATT&CK (sahte HTTP)
 │   ├── test_reports.py       # PDF doğrulama ve manifest kuralları
