@@ -5,6 +5,7 @@ Local SDK'sına ihtiyaç duyar. Böylece hem ingestion betiği hem de çalışma
 zamanı (runtime) aynı parçalama mantığını kullanır ve kod tekrarı olmaz.
 """
 
+import os
 import re
 
 DEFAULT_MAX_WORDS = 150
@@ -23,6 +24,23 @@ MIN_CHUNK_CHARS = 50
 # 3000 karaktere kadar süre düz; ötesinde patlıyor ve Foundry Local isteği
 # iptal edip ingest'i tamamen düşürüyor. Sınır o düz bölgenin ucunda.
 MAX_CHUNK_CHARS = 3000
+
+
+class PdfExtractionError(RuntimeError):
+    """PDF okunamadı: bozuk, şifreli ya da aslında PDF değil.
+
+    Ayrı bir tip olmasının somut sebebi var. PyPDF2 kendi hata sınıflarını
+    (`PdfReadError`, `EmptyFileError`, `DependencyError` ...) fırlatıyor ve bu
+    hata iki ayrı yerde yukarı kaçıyordu:
+
+      * `POST /api/upload` — geçersiz bir dosya 500 (ham stack trace) veriyordu,
+        oysa bu kullanıcı hatası: doğru cevap 400.
+      * `scripts/ingest_data.py` — `data/reports/` içindeki **tek** okunamayan
+        dosya 45 dakikalık kurulumun tamamını düşürüyordu.
+
+    Çağıranların PyPDF2'yi import etmesi gerekmesin diye hata burada tek bir
+    tipe sarmalanıyor.
+    """
 
 
 def _split_oversized(sentence, max_words, max_chars):
@@ -129,15 +147,27 @@ def smart_chunk_text(
 
 
 def extract_pdf_text(pdf_path):
-    """PDF'i düz metne çevirir. Metin katmanı olmayan sayfaları atlar."""
+    """PDF'i düz metne çevirir. Metin katmanı olmayan sayfaları atlar.
+
+    Dosya okunamazsa `PdfExtractionError` fırlatır. Dosya sistemi hataları
+    (`OSError`) bilinçli olarak sarmalanmıyor: "bu dosya bozuk" ile "bu dosya
+    yok" farklı sorunlar ve farklı yerlerde ele alınmaları gerekiyor.
+    """
     import PyPDF2
 
     with open(pdf_path, "rb") as f:
-        reader = PyPDF2.PdfReader(f)
-        pages = []
-        for page in reader.pages:
-            # Taranmış (görsel) sayfalarda extract_text() None dönebilir
-            pages.append(page.extract_text() or "")
+        try:
+            reader = PyPDF2.PdfReader(f)
+            pages = []
+            for page in reader.pages:
+                # Taranmış (görsel) sayfalarda extract_text() None dönebilir
+                pages.append(page.extract_text() or "")
+        except OSError:
+            raise
+        except Exception as e:  # noqa: BLE001 - PyPDF2 birçok farklı tip fırlatıyor
+            raise PdfExtractionError(
+                f"PDF okunamadı ({os.path.basename(pdf_path)}): {type(e).__name__}: {e}"
+            ) from e
     return "\n".join(pages)
 
 

@@ -363,6 +363,61 @@ def test_pdf_chunks_carry_document_hash_and_source_type(conn, embedder, tmp_path
     assert uid.startswith(f"pdf::{digest}::")
 
 
+# ── Okunamayan PDF ───────────────────────────────────────────────
+# `data/reports/` klasörüne elle ya da arayüzden dosya konabiliyor. Tek bir
+# bozuk dosya 45 dakikalık vektörlemeyi çöpe atmamalı — ama sessizce de
+# geçilmemeli, yoksa bilgi tabanının eksik olduğunu kimse fark etmez.
+
+def test_unreadable_pdf_is_skipped_without_aborting_the_run(conn, embedder, tmp_path):
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    (reports / "bozuk.pdf").write_bytes(b"%PDF-1.7\nbu dosya bozuk")
+    shutil.copy(FIXTURE_PDF, reports / "saglam.pdf")
+
+    totals = ingest_data.ingest_pdfs(conn, embedder, str(reports))
+
+    assert totals["unreadable"] == 1
+    assert totals["inserted"] > 0, "sağlam dosya yine ingest edilmeli"
+    assert totals["files"] == 2
+
+
+def test_unreadable_pdf_makes_the_exit_code_non_zero(tmp_path, monkeypatch, capsys):
+    """Eksik kurulum çıkış koduna yansımalı; iş akışı bunu görebilmeli."""
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    (reports / "bozuk.pdf").write_bytes(b"%PDF-1.7\nbozuk")
+
+    monkeypatch.setattr(ingest_data, "load_embedding_client", lambda: FakeEmbeddingClient())
+
+    kod = ingest_data.main([
+        "--db", str(tmp_path / "kb.db"),
+        "--reports-dir", str(reports),
+        "--skip-nvd", "--skip-kev", "--skip-attack",
+    ])
+
+    assert kod == 1
+    assert "okunamadığı için atlanan PDF: 1" in capsys.readouterr().err
+
+
+def test_extract_pdf_text_raises_a_typed_error(tmp_path):
+    """Çağıranların PyPDF2'yi import etmesi gerekmemeli."""
+    from src.chunking import PdfExtractionError, extract_pdf_text
+
+    bozuk = tmp_path / "bozuk.pdf"
+    bozuk.write_bytes(b"%PDF-1.7 bozuk")
+
+    with pytest.raises(PdfExtractionError):
+        extract_pdf_text(str(bozuk))
+
+
+def test_missing_file_is_not_reported_as_a_broken_pdf(tmp_path):
+    """"dosya yok" ile "dosya bozuk" farklı sorunlar; tip de farklı kalmalı."""
+    from src.chunking import extract_pdf_text
+
+    with pytest.raises(OSError):
+        extract_pdf_text(str(tmp_path / "yok.pdf"))
+
+
 # ── Arayüzden yükleme (server /api/upload) ───────────────────────
 def test_repeated_web_upload_creates_no_duplicate_chunks(tmp_path, monkeypatch):
     """Aynı PDF arayüzden iki kez yüklenince chunk'lar tekrarlanmamalı."""

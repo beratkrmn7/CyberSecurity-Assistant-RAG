@@ -36,6 +36,7 @@ from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
+from src.chunking import PdfExtractionError
 from src.foundry_runtime import PUBLIC_LOAD_ERROR, LoadAttribution
 from src.rag_core import (
     DB_PATH,
@@ -52,10 +53,32 @@ from src.rag_core import (
     prepare_query,
     runtime,
     stream_completion,
+    warm_retrieval_cache,
 )
 
 WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
 REPORTS_DIR = os.path.join("data", "reports")
+
+# ── Yükleme sınırları ────────────────────────────────────────────
+# Sınır `scripts/download_public_reports.py` ile aynı: iki yol da aynı klasöre
+# (`data/reports/`) yazıyor, dolayısıyla aynı kuralla korunmaları gerekiyor.
+# Eskiden yükleme uç noktası dosyayı `file.file.read()` ile **tamamen belleğe**
+# alıyordu: 2 GB'lık bir dosya 2 GB RAM demekti ve modeller zaten 4.3 GB
+# tutuyor. Artık parça parça okunup diske yazılıyor ve sınır aşılınca kesiliyor.
+MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_MB", 30)) * 1024 * 1024
+UPLOAD_BLOCK_BYTES = 1 << 20
+
+# Uzantı bir iddiadır, kanıt değil: `.pdf` adı taşıyan bir ZIP ya da HTML hata
+# sayfası kolayca yüklenebilir. İlk baytlar gerçek biçimi söyler.
+PDF_MAGIC = b"%PDF-"
+
+# Model hiç içerik üretmediğinde kullanıcıya gösterilen metin. Sebebi yerel
+# ve teknik (kapanmayan düşünme bloğu) olduğu için mesaj kullanıcının
+# yapabileceği şeyi söylüyor.
+EMPTY_ANSWER_MESSAGE = (
+    "Model bu soru için boş cevap üretti (düşünme bloğunu kapatmadan token "
+    "bütçesini doldurdu). Soruyu daha dar ifade etmeyi deneyin."
+)
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
@@ -81,6 +104,35 @@ def preload_enabled() -> bool:
     )
 
 
+def _warm_retrieval_cache() -> None:
+    """Retrieval önbelleklerini kurar; hata sunucuyu düşürmez, log'a yazılır.
+
+    Model yüklemesinden **ayrı** bir iş: yalnızca SQLite okuyor, dolayısıyla
+    modeller inmemiş ya da yüklenemiyor olsa bile çalışır ve model yüklemesini
+    beklemez.
+    """
+    started = time.perf_counter()
+    try:
+        count = warm_retrieval_cache()
+    except Exception as e:  # noqa: BLE001 - önbellek ısınması isteğe bağlı bir hız kazancı
+        logger.warning("retrieval_warmup_failed error=%s", type(e).__name__)
+        return
+    logger.info(
+        "retrieval_cache_ready chunks=%d duration_ms=%.0f",
+        count,
+        (time.perf_counter() - started) * 1000,
+    )
+
+
+def _start_retrieval_warm_up() -> threading.Thread:
+    """Önbellek ısınmasını arka planda başlatır ve hemen döner."""
+    thread = threading.Thread(
+        target=_warm_retrieval_cache, name="retrieval-warmup", daemon=True
+    )
+    thread.start()
+    return thread
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Açılışta modelleri arka planda ısıtır.
@@ -101,6 +153,7 @@ async def lifespan(app: FastAPI):
             EMBED_MODEL,
         )
         runtime.start_background_warm_up()
+        _start_retrieval_warm_up()
     else:
         logger.info("preload_disabled pid=%d", PROCESS_ID)
     yield
@@ -274,6 +327,56 @@ def score(payload: dict):
     }
 
 
+def _store_upload(upload_file, save_path):
+    """Yüklenen dosyayı parça parça diske yazar; boyutu ve PDF başlığını doğrular.
+
+    Önce geçici bir `.part` dosyasına yazılıp sonra taşınıyor (indiricinin
+    yaptığı gibi): doğrulamayı geçemeyen ya da yarım kalan bir dosya
+    `data/reports/` altında PDF gibi durmamalı — o klasör bilgi tabanının
+    kaynağı ve `scripts/ingest_data.py` orada bulduğu her `.pdf`'i okumaya
+    çalışıyor.
+
+    Yazılan bayt sayısını döndürür.
+    """
+    tmp_path = f"{save_path}.part-{os.getpid()}"
+    total = 0
+    header_checked = False
+
+    try:
+        with open(tmp_path, "wb") as out:
+            while True:
+                block = upload_file.read(UPLOAD_BLOCK_BYTES)
+                if not block:
+                    break
+                if not header_checked:
+                    if not block.startswith(PDF_MAGIC):
+                        raise HTTPException(
+                            400,
+                            "Dosya bir PDF değil: içerik `%PDF-` başlığıyla başlamıyor.",
+                        )
+                    header_checked = True
+                total += len(block)
+                # Sınır **yazarken** uygulanıyor: `Content-Length` istemcinin
+                # beyanı ve yanlış olabilir.
+                if total > MAX_UPLOAD_BYTES:
+                    raise HTTPException(
+                        413,
+                        f"Dosya çok büyük: en fazla "
+                        f"{MAX_UPLOAD_BYTES // (1024 * 1024)} MB yüklenebilir.",
+                    )
+                out.write(block)
+
+        if not header_checked:
+            raise HTTPException(400, "Dosya boş.")
+        os.replace(tmp_path, save_path)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
+
+    return total
+
+
 @app.post("/api/upload")
 def upload(file: UploadFile = File(...)):
     """PDF yükler, parçalar, vektörleyip veritabanına ekler.
@@ -281,16 +384,30 @@ def upload(file: UploadFile = File(...)):
     Aynı belge (aynı SHA-256) ikinci kez yüklenirse chunk'lar tekrarlanmaz;
     yanıt bunu `duplicate` alanıyla açıkça bildirir. Sessizce "0 chunk eklendi"
     demek kullanıcıya yüklemenin başarısız olduğunu düşündürürdü.
+
+    Doğrulama sırası bilinçli: ad → içerik → *sonra* ingest. Ingest ilk adımda
+    embedding istemcisini istiyor, yani modelleri yüklüyor; geçersiz bir dosya
+    için 2.7 GB'lık modeli belleğe almanın anlamı yok.
     """
     name = _safe_pdf_name(file.filename or "")
     os.makedirs(REPORTS_DIR, exist_ok=True)
     save_path = os.path.join(REPORTS_DIR, name)
 
-    with open(save_path, "wb") as f:
-        f.write(file.file.read())
+    _store_upload(file.file, save_path)
 
     try:
         result = ingest_single_pdf(save_path)
+    except PdfExtractionError as e:
+        # `%PDF-` başlığı doğru ama dosya yine okunamıyor (kesik, şifreli,
+        # bozuk). Bu bir sunucu hatası değil, geçersiz girdi. Dosya da
+        # bırakılmıyor: kalırsa bir sonraki `ingest_data.py` koşumunda yeniden
+        # ayrıştırılmaya çalışılırdı.
+        logger.warning("upload_unreadable name=%s error=%s", name, e)
+        if os.path.exists(save_path):
+            os.remove(save_path)
+        raise HTTPException(
+            400, "PDF okunamadı: dosya bozuk, şifreli ya da metin katmanı yok."
+        ) from e
     except ModelNotReadyError as e:
         raise HTTPException(503, str(e)) from e
 
@@ -351,7 +468,7 @@ def _log_request(metrics: dict, session_id, phase: str) -> None:
         "waited_for_model_load=%s triggered_model_load=%s model_load_ms=%s retrieval_ms=%s "
         "queue_wait_ms=%s first_token_ms=%s request_to_first_token_ms=%s "
         "generation_ms=%s total_ms=%s generated=%s generation_failed=%s "
-        "source_count=%d",
+        "empty_answer=%s source_count=%d",
         phase,
         PROCESS_ID,
         threading.get_ident(),
@@ -369,6 +486,7 @@ def _log_request(metrics: dict, session_id, phase: str) -> None:
         metrics["total_ms"],
         metrics["generated"],
         metrics["generation_failed"],
+        metrics["empty_answer"],
         metrics["source_count"],
     )
 
@@ -414,6 +532,7 @@ def _answer_stream(question, history, severities, sources, session_id):
         "total_ms": 0.0,
         "generated": False,
         "generation_failed": False,
+        "empty_answer": False,
         "source_count": 0,
     }
     completed = False
@@ -551,6 +670,36 @@ def _answer_stream(question, history, severities, sources, session_id):
 
             metrics["generation_ms"] = _ms(time.perf_counter() - slot.acquired_at)
 
+        answer = "".join(parts).strip()
+
+        # Sıfır karakterlik "başarılı" üretim diye bir şey yok. Ölçülen vaka:
+        # `qwen3-4b`, `/no_think` verilmiş olmasına rağmen `<think>` bloğunu
+        # açtı ve 400 token'lık bütçe içinde hiç kapatmadı; filtre bloğu attığı
+        # için akışa tek karakter bile girmedi (271 saniyede boş cevap).
+        # Eskiden bu durum `done` + boş metin + `generated: true` olarak
+        # raporlanıyordu: arayüzde sessizce boş bir balon, ölçümde başarılı bir
+        # istek. Hata olduğunu söylemek, boş balon göstermekten dürüst.
+        if not metrics["generation_failed"] and not answer:
+            logger.warning(
+                "empty_generation request_id=%s duration_ms=%.0f",
+                request_id,
+                metrics["generation_ms"],
+            )
+            metrics["empty_answer"] = True
+            yield _sse(
+                {
+                    "type": "error",
+                    "kind": "empty",
+                    "message": EMPTY_ANSWER_MESSAGE,
+                    "request_id": request_id,
+                }
+            )
+            _finalize_metrics(metrics, t0, attribution)
+            _log_request(metrics, session_id, "empty_answer")
+            yield _sse(metrics)
+            completed = True
+            return
+
         if metrics["generation_failed"]:
             # Başarısız üretim `done` yayınlamaz ve `generated` False kalır;
             # eskiden hata metne çevrilip token gibi akıtıldığı için başarılı
@@ -574,7 +723,7 @@ def _answer_stream(question, history, severities, sources, session_id):
         yield _sse(
             {
                 "type": "done",
-                "answer": "".join(parts).strip(),
+                "answer": answer,
                 "below_threshold": False,
                 "generated": True,
                 "request_id": request_id,

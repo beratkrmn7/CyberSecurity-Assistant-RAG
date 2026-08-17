@@ -8,6 +8,7 @@ dosya adı temizleme test ediliyor.
 import json
 import time
 import uuid
+from pathlib import Path
 
 import pytest
 from fastapi import HTTPException
@@ -206,6 +207,70 @@ def test_model_hazir_degil_hatasi_akista_da_sizdirmaz(monkeypatch):
         assert kalip not in yanit.text, f"akış iç ayrıntı sızdırıyor: {kalip}"
 
 
+# ── Retrieval önbelleğinin ısınması ──────────────────────────────
+# Modeller açılışta ısıtılıyordu ama vektör önbelleği ve sözcüksel indeks
+# ısıtılmıyordu; ölçüldü: 2.871 chunk'ta bu 3.1 saniye ve maliyet **ilk soruya**
+# biniyordu. Isınma model gerektirmez (yalnızca SQLite okur).
+
+def test_retrieval_onbellegi_model_yuklemeden_isinir(tmp_path, monkeypatch):
+    from src import knowledge_base as kb
+    from src import rag_core
+
+    db_path = str(tmp_path / "kb.db")
+    baglanti = kb.connect(db_path)
+    try:
+        kb.init_db(baglanti)
+        for i in range(3):
+            kb.insert_chunk(
+                baglanti, "nvd", f"CVE-{i}", "HIGH", f"Apache zafiyeti {i}",
+                [0.1, 0.2, 0.3], kb.record_uid("nvd", f"CVE-{i}"),
+                source_type=kb.SOURCE_TYPE_NVD,
+            )
+        baglanti.commit()
+    finally:
+        baglanti.close()
+
+    monkeypatch.setattr(rag_core, "DB_PATH", db_path)
+    rag_core.invalidate_embeddings_cache()
+
+    def model_istenmemeli():
+        raise AssertionError("önbellek ısınması model yükledi")
+
+    monkeypatch.setattr(rag_core.runtime, "get_embedding_client", model_istenmemeli)
+
+    try:
+        assert rag_core.warm_retrieval_cache() == 3
+        # İkinci çağrı önbelleği yeniden kurmamalı.
+        assert rag_core.warm_retrieval_cache() == 3
+    finally:
+        # Sonraki testler gerçek veritabanını görsün.
+        rag_core.invalidate_embeddings_cache()
+
+
+def test_isinma_ipligi_baslatilir_ve_sunucuyu_bloke_etmez(monkeypatch):
+    """Isınma arka planda: açılış onu beklememeli."""
+    cagrildi = []
+    monkeypatch.setattr(server, "warm_retrieval_cache", lambda: cagrildi.append(1) or 7)
+
+    thread = server._start_retrieval_warm_up()
+    thread.join(timeout=5)
+
+    assert thread.daemon, "ısınma iş parçacığı süreç kapanışını engellememeli"
+    assert cagrildi == [1]
+
+
+def test_isinma_hatasi_sunucuyu_dusurmez(monkeypatch):
+    """Veritabanı yoksa ısınma sessizce vazgeçmeli; sayfa yine açılmalı."""
+    def patlayan():
+        raise RuntimeError("veritabanı yok")
+
+    monkeypatch.setattr(server, "warm_retrieval_cache", patlayan)
+
+    server._warm_retrieval_cache()  # istisna yükseltmemeli
+
+    assert client.get("/api/meta").status_code == 200
+
+
 def test_warmup_durum_dondurur():
     """Isınma çağrısı istek yapan tarafı bloke etmeden durum döndürmeli."""
     data = client.post("/api/warmup").json()
@@ -322,6 +387,107 @@ def test_temizlenen_ad_hicbir_zaman_ayirici_icermez():
         temiz = _safe_pdf_name(ham)
         assert "/" not in temiz and "\\" not in temiz
         assert not temiz.startswith("..")
+
+
+# ── /api/upload doğrulaması ──────────────────────────────────────
+# Uzantı denetimi (yukarıda) bir *ad* denetimidir; buradaki testler **içeriği**
+# denetliyor. Üç somut boşluk kapatıldı: boyut sınırı yoktu (dosya tamamen
+# belleğe okunuyordu), `%PDF-` başlığı hiç kontrol edilmiyordu ve okunamayan bir
+# PDF 500 dönüp `data/reports/` altında kalıyordu — o klasör bilgi tabanının
+# kaynağı olduğu için bir sonraki ingest'i de düşürüyordu.
+
+GECERLI_PDF = (Path(__file__).parent / "fixtures" / "sample-report.pdf").read_bytes()
+
+
+@pytest.fixture
+def reports_dir(tmp_path, monkeypatch):
+    """Yüklemeleri gerçek `data/reports/` yerine geçici klasöre yönlendirir."""
+    hedef = tmp_path / "reports"
+    hedef.mkdir()
+    monkeypatch.setattr(server, "REPORTS_DIR", str(hedef))
+    return hedef
+
+
+def _yukle(icerik, ad="rapor.pdf"):
+    return client.post(
+        "/api/upload", files={"file": (ad, icerik, "application/pdf")}
+    )
+
+
+def test_pdf_olmayan_icerik_reddedilir(reports_dir):
+    """`.pdf` adı taşıyan bir ZIP içerik denetiminden geçmemeli."""
+    yanit = _yukle(b"PK\x03\x04 aslinda bir zip dosyasi", ad="sahte.pdf")
+
+    assert yanit.status_code == 400
+    assert "PDF" in yanit.json()["detail"]
+    assert list(reports_dir.iterdir()) == [], "reddedilen dosya diske bırakıldı"
+
+
+def test_bos_dosya_reddedilir(reports_dir):
+    yanit = _yukle(b"")
+
+    assert yanit.status_code == 400
+    assert list(reports_dir.iterdir()) == []
+
+
+def test_boyut_sinirini_asan_dosya_413_doner(reports_dir, monkeypatch):
+    """Sınır yazarken uygulanıyor; istemcinin beyanına güvenilmiyor."""
+    monkeypatch.setattr(server, "MAX_UPLOAD_BYTES", 2048)
+    monkeypatch.setattr(server, "UPLOAD_BLOCK_BYTES", 512)
+
+    yanit = _yukle(b"%PDF-1.7\n" + b"x" * 5000)
+
+    assert yanit.status_code == 413
+    assert "MB" in yanit.json()["detail"]
+    assert list(reports_dir.iterdir()) == [], "sınırı aşan yarım dosya bırakıldı"
+
+
+def test_sinirin_altindaki_dosya_kabul_edilir(reports_dir, monkeypatch):
+    """Sınır denetimi geçerli yüklemeyi engellememeli."""
+    monkeypatch.setattr(
+        server, "ingest_single_pdf",
+        lambda path: {
+            "added": 3, "duplicates": 0, "total": 3,
+            "duplicate_document": False, "sha256": "abc",
+        },
+    )
+
+    yanit = _yukle(GECERLI_PDF)
+
+    assert yanit.status_code == 200
+    assert yanit.json()["added"] == 3
+    assert (reports_dir / "rapor.pdf").read_bytes() == GECERLI_PDF
+
+
+def test_bozuk_pdf_400_doner_ve_dosya_silinir(reports_dir, monkeypatch):
+    """`%PDF-` başlığı doğru ama içerik okunamıyor.
+
+    `ingest_single_pdf` **sahtelenmiyor**: gerçek yol sınanıyor. Model
+    yüklenmemesi de bu testin konusu — parçalama embedding istemcisinden önce
+    yapıldığı için bozuk dosya 2.7 GB'lık modeli hiç istemez.
+    """
+    from src import rag_core
+
+    monkeypatch.setattr(rag_core, "DB_PATH", str(reports_dir / "kb.db"))
+
+    def model_istenmemeli():
+        raise AssertionError("bozuk PDF için model yüklendi")
+
+    monkeypatch.setattr(rag_core.runtime, "get_embedding_client", model_istenmemeli)
+
+    yanit = _yukle(b"%PDF-1.7\nbu dosya bir PDF gibi baslar ama bozuk")
+
+    assert yanit.status_code == 400
+    assert "PDF okunamadı" in yanit.json()["detail"]
+    assert not (reports_dir / "rapor.pdf").exists(), (
+        "okunamayan dosya bilgi tabanı klasöründe bırakıldı — sonraki ingest'i düşürür"
+    )
+
+
+def test_gecici_part_dosyasi_birakilmaz(reports_dir):
+    _yukle(b"aslinda pdf degil")
+
+    assert list(reports_dir.glob("*.part*")) == []
 
 
 # ── Üretim yolu (sahte çalışma zamanıyla, model yüklemeden) ──────
@@ -710,6 +876,50 @@ def test_uretim_hatasindan_sonraki_istek_calisir(patlayan_model, monkeypatch):
 
     assert olaylar[-1]["generated"] is True
     assert olaylar[-1]["generation_failed"] is False
+
+
+# ── Boş üretim ───────────────────────────────────────────────────
+# Ölçülen vaka: `qwen3-4b`, `/no_think` verilmiş olmasına rağmen `<think>`
+# bloğunu hiç kapatmadı ve filtre bloğu attığı için akışa hiç token girmedi —
+# 271 saniyede boş cevap. Sunucu bunu `done` + boş metin + `generated: true`
+# diye raporluyordu: arayüzde sessizce boş bir balon.
+
+@pytest.mark.parametrize("bos_akis", [[], [""], ["   ", "\n"]])
+def test_bos_uretim_basarili_sayilmaz(sahte_uretim, monkeypatch, bos_akis):
+    monkeypatch.setattr(server, "stream_completion", lambda *a, **k: iter(bos_akis))
+
+    olaylar = sse_events(ask("Lazarus grubu hangi teknikleri kullanıyor?"))
+    tipler = [e["type"] for e in olaylar]
+    metrics = olaylar[-1]
+
+    assert "done" not in tipler, "boş üretim tamamlanmış cevap yayınladı"
+    hata = next(e for e in olaylar if e["type"] == "error")
+    assert hata["kind"] == "empty"
+    assert hata["request_id"]
+    assert metrics["generated"] is False
+    assert metrics["empty_answer"] is True
+    # Boş üretim bir SDK hatası değil; ikisi karışmamalı.
+    assert metrics["generation_failed"] is False
+
+
+def test_dolu_cevap_bos_sayilmaz(sahte_uretim):
+    metrics = sse_events(ask("Lazarus grubu hangi teknikleri kullanıyor?"))[-1]
+
+    assert metrics["empty_answer"] is False
+    assert metrics["generated"] is True
+
+
+def test_bos_uretimden_sonraki_istek_calisir(sahte_uretim, monkeypatch):
+    """Boş cevap sunucuyu ya da üretim kilidini bozmamalı."""
+    monkeypatch.setattr(server, "stream_completion", lambda *a, **k: iter([]))
+    sse_events(ask("Lazarus grubu hangi teknikleri kullanıyor?"))
+
+    assert sahte_uretim.get_status()["generation_busy"] is False
+
+    monkeypatch.setattr(server, "stream_completion", lambda *a, **k: iter(["tamam"]))
+    olaylar = sse_events(ask("Lazarus grubu hangi teknikleri kullanıyor?"))
+
+    assert olaylar[-1]["generated"] is True
 
 
 def test_basarili_cevapta_hata_isareti_yok(sahte_uretim):

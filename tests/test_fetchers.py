@@ -97,6 +97,48 @@ def test_get_gives_up_after_all_retries():
         )
 
 
+# ── log(): yazılamayan karakter çıktıyı düşürmemeli ──────────────
+# Ölçülen vaka: `scripts/eval_knowledge_retrieval.py` bir CTI raporundan gelen
+# Wingdings madde imini (``) basmaya çalışırken Windows konsolunun cp1254
+# kodlamasında `UnicodeEncodeError` alıyor ve **değerlendirmenin tamamı**
+# çöküyordu. Bir kodlama ayrıntısı ölçümü engellememeli.
+
+class LimitedEncodingStream:
+    """Yalnızca cp1254'ün kodlayabildiği karakterleri kabul eden akış."""
+
+    encoding = "cp1254"
+
+    def __init__(self):
+        self.written = []
+
+    def write(self, text):
+        text.encode(self.encoding)  # kodlanamazsa UnicodeEncodeError
+        self.written.append(text)
+
+    def flush(self):
+        pass
+
+
+def test_log_replaces_characters_the_console_cannot_encode():
+    stream = LimitedEncodingStream()
+
+    http_fetch.log("Apache CVE  madde imi", stream=stream)
+
+    çıktı = "".join(stream.written)
+    assert "Apache CVE" in çıktı, "satır tamamen kaybolmamalı"
+    assert "" not in çıktı
+    assert "?" in çıktı
+
+
+def test_log_leaves_encodable_output_untouched():
+    """Yedek yol yalnızca istisnada çalışmalı; normal çıktı birebir aynı kalmalı."""
+    stream = LimitedEncodingStream()
+
+    http_fetch.log("Türkçe çıktı bozulmamalı: şığüöç", stream=stream)
+
+    assert "".join(stream.written).startswith("Türkçe çıktı bozulmamalı: şığüöç")
+
+
 def test_write_json_atomic_leaves_no_temporary_file(tmp_path):
     target = tmp_path / "veri.json"
     http_fetch.write_json_atomic(str(target), {"a": 1})

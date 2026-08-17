@@ -1,0 +1,361 @@
+{
+  "generated_at": "2026-08-17T15:29:52+00:00",
+  "db_path": "knowledge_base.db",
+  "min_score": 0.42,
+  "top_k": 2,
+  "passed": 6,
+  "total": 6,
+  "elapsed_seconds": 14.61,
+  "results": [
+    {
+      "id": "apache-critical",
+      "question": "Apache'yi etkileyen kritik güvenlik zafiyetleri neler?",
+      "expected_source_types": [
+        "nvd-cve",
+        "cisa-kev",
+        "report-pdf"
+      ],
+      "passed": true,
+      "reason": "tamam",
+      "effective_results": 2,
+      "results": [
+        {
+          "score": 0.511,
+          "source": "cisa-2022-top-routinely-exploited-vulnerabilities.pdf",
+          "source_id": "chunk_43",
+          "source_type": "report-pdf",
+          "severity": null,
+          "passes_threshold": true,
+          "preview": "Apache Log4j Security Vulnerabilities For additional information, see joint CSA: Mitigating Log4Shell and Other Log4j - Related Vulnerabilities CISA webpage: Ap"
+        },
+        {
+          "score": 0.475,
+          "source": "cisa-kev",
+          "source_id": "CVE-2021-41773",
+          "source_type": "cisa-kev",
+          "severity": null,
+          "passes_threshold": true,
+          "preview": "Source: CISA KEV (Known Exploited Vulnerabilities Catalog) CVE ID: CVE-2021-41773 Vulnerability name: Apache HTTP Server Path Traversal Vulnerability Vendor/Pro"
+        },
+        {
+          "score": 0.468,
+          "source": "cisa-log4shell-log4j-mitigation-2021.pdf",
+          "source_id": "chunk_23",
+          "source_type": "report-pdf",
+          "severity": null,
+          "passes_threshold": true,
+          "preview": "o NCC Group: log4j -jndi-be-gone: A simple mitigation for CVE -2021 -44228    o Amazon AWS:    GitHub page : hotpatch -for-apache -log4j2    Blog: Hotpatch fo"
+        },
+        {
+          "score": 0.463,
+          "source": "cisa-fbi-nsa-dprk-cyber-espionage-2024.pdf",
+          "source_id": "chunk_12",
+          "source_type": "report-pdf",
+          "severity": null,
+          "passes_threshold": true,
+          "preview": "CVEs researched include:  CVE-2023-46604 – Apache ActiveMQ  CVE-2023-42793 – TeamCity  CVE-2023-3519 – Citrix NetScaler  CVE-2023-35078 – Ivanti Endpoint Ma"
+        },
+        {
+          "score": 0.462,
+          "source": "cisa-2022-top-routinely-exploited-vulnerabilities.pdf",
+          "source_id": "chunk_42",
+          "source_type": "report-pdf",
+          "severity": null,
+          "passes_threshold": true,
+          "preview": "Jira Atlassian: Confluence  Server We bwork OGNL  injection - CVE-2021 -26084  CISA Alert:   Atlassian Releases Security  Updates for Confluence  Server and Dat"
+        }
+      ]
+    },
+    {
+      "id": "windows-known-exploited",
+      "question": "Bilinen şekilde istismar edilen Windows zafiyetleri hangileri?",
+      "expected_source_types": [
+        "cisa-kev",
+        "report-pdf",
+        "nvd-cve"
+      ],
+      "passed": true,
+      "reason": "tamam",
+      "effective_results": 2,
+      "results": [
+        {
+          "score": 0.504,
+          "source": "mitre-attack-technique",
+          "source_id": "T1564.003",
+          "source_type": "mitre-attack",
+          "severity": null,
+          "passes_threshold": true,
+          "preview": "Source: MITRE ATT&CK technique ATT&CK ID: T1564.003 Name: Hidden Window Tactics: stealth Platforms: Linux, macOS, Windows Parent technique: T1564 URL: https://a"
+        },
+        {
+          "score": 0.442,
+          "source": "cisa-kev",
+          "source_id": "CVE-2021-41379",
+          "source_type": "cisa-kev",
+          "severity": null,
+          "passes_threshold": true,
+          "preview": "Source: CISA KEV (Known Exploited Vulnerabilities Catalog) CVE ID: CVE-2021-41379 Vulnerability name: Microsoft Windows Installer Privilege Escalation Vulnerabi"
+        },
+        {
+          "score": 0.441,
+          "source": "mitre-attack-technique",
+          "source_id": "T1047",
+          "source_type": "mitre-attack",
+          "severity": null,
+          "passes_threshold": true,
+          "preview": "Source: MITRE ATT&CK technique ATT&CK ID: T1047 Name: Windows Management Instrumentation Tactics: execution Platforms: Windows URL: https://attack.mitre.org/tec"
+        },
+        {
+          "score": 0.435,
+          "source": "google-tag-year-in-review-of-zero-days.pdf",
+          "source_id": "chunk_19",
+          "source_type": "report-pdf",
+          "severity": null,
+          "passes_threshold": true,
+          "preview": "Following the trends from  the last few years, we’re seeing a wide variety of  components targeted for LPEs, in contrast with 2019  where more than 50% of the i"
+        },
+        {
+          "score": 0.434,
+          "source": "cisa-kev",
+          "source_id": "CVE-2022-41091",
+          "source_type": "cisa-kev",
+          "severity": null,
+          "passes_threshold": true,
+          "preview": "Source: CISA KEV (Known Exploited Vulnerabilities Catalog) CVE ID: CVE-2022-41091 Vulnerability name: Microsoft Windows Mark of the Web (MOTW) Security Feature"
+        }
+      ]
+    },
+    {
+      "id": "ransomware-cves",
+      "question": "Fidye yazılımı (ransomware) kampanyalarında hangi CVE'ler kullanıldı?",
+      "expected_source_types": [
+        "cisa-kev"
+      ],
+      "passed": true,
+      "reason": "tamam",
+      "effective_results": 2,
+      "results": [
+        {
+          "score": 0.761,
+          "source": "cisa-kev",
+          "source_id": "CVE-2015-7645",
+          "source_type": "cisa-kev",
+          "severity": null,
+          "passes_threshold": true,
+          "preview": "Source: CISA KEV (Known Exploited Vulnerabilities Catalog) CVE ID: CVE-2015-7645 Vulnerability name: Adobe Flash Player Arbitrary Code Execution Vulnerability V"
+        },
+        {
+          "score": 0.76,
+          "source": "cisa-kev",
+          "source_id": "CVE-2021-22986",
+          "source_type": "cisa-kev",
+          "severity": null,
+          "passes_threshold": true,
+          "preview": "Source: CISA KEV (Known Exploited Vulnerabilities Catalog) CVE ID: CVE-2021-22986 Vulnerability name: F5 BIG-IP and BIG-IQ Centralized Management iControl REST"
+        },
+        {
+          "score": 0.753,
+          "source": "cisa-kev",
+          "source_id": "CVE-2020-5902",
+          "source_type": "cisa-kev",
+          "severity": null,
+          "passes_threshold": true,
+          "preview": "Source: CISA KEV (Known Exploited Vulnerabilities Catalog) CVE ID: CVE-2020-5902 Vulnerability name: F5 BIG-IP Traffic Management User Interface (TMUI) Remote C"
+        },
+        {
+          "score": 0.747,
+          "source": "cisa-kev",
+          "source_id": "CVE-2016-1019",
+          "source_type": "cisa-kev",
+          "severity": null,
+          "passes_threshold": true,
+          "preview": "Source: CISA KEV (Known Exploited Vulnerabilities Catalog) CVE ID: CVE-2016-1019 Vulnerability name: Adobe Flash Player Arbitrary Code Execution Vulnerability V"
+        },
+        {
+          "score": 0.743,
+          "source": "cisa-kev",
+          "source_id": "CVE-2021-22005",
+          "source_type": "cisa-kev",
+          "severity": null,
+          "passes_threshold": true,
+          "preview": "Source: CISA KEV (Known Exploited Vulnerabilities Catalog) CVE ID: CVE-2021-22005 Vulnerability name: VMware vCenter Server File Upload Vulnerability Vendor/Pro"
+        }
+      ]
+    },
+    {
+      "id": "lazarus-attack-techniques",
+      "question": "Lazarus Group hangi ATT&CK tekniklerini kullanıyor?",
+      "expected_source_types": [
+        "mitre-attack",
+        "report-pdf"
+      ],
+      "passed": true,
+      "reason": "tamam",
+      "effective_results": 2,
+      "results": [
+        {
+          "score": 0.826,
+          "source": "mitre-attack-relationship",
+          "source_id": "G0032-technique-3",
+          "source_type": "mitre-attack",
+          "severity": null,
+          "passes_threshold": true,
+          "preview": "Source: MITRE ATT&CK relationships Group/Campaign ATT&CK ID: G0032 Name: Lazarus Group Aliases: Lazarus Group, Labyrinth Chollima, HIDDEN COBRA, Guardians of Pe"
+        },
+        {
+          "score": 0.811,
+          "source": "mitre-attack-relationship",
+          "source_id": "G0032-technique-5",
+          "source_type": "mitre-attack",
+          "severity": null,
+          "passes_threshold": true,
+          "preview": "Source: MITRE ATT&CK relationships Group/Campaign ATT&CK ID: G0032 Name: Lazarus Group Aliases: Lazarus Group, Labyrinth Chollima, HIDDEN COBRA, Guardians of Pe"
+        },
+        {
+          "score": 0.811,
+          "source": "mitre-attack-relationship",
+          "source_id": "G0032-technique-2",
+          "source_type": "mitre-attack",
+          "severity": null,
+          "passes_threshold": true,
+          "preview": "Source: MITRE ATT&CK relationships Group/Campaign ATT&CK ID: G0032 Name: Lazarus Group Aliases: Lazarus Group, Labyrinth Chollima, HIDDEN COBRA, Guardians of Pe"
+        },
+        {
+          "score": 0.79,
+          "source": "mitre-attack-relationship",
+          "source_id": "G0032-technique-4",
+          "source_type": "mitre-attack",
+          "severity": null,
+          "passes_threshold": true,
+          "preview": "Source: MITRE ATT&CK relationships Group/Campaign ATT&CK ID: G0032 Name: Lazarus Group Aliases: Lazarus Group, Labyrinth Chollima, HIDDEN COBRA, Guardians of Pe"
+        },
+        {
+          "score": 0.788,
+          "source": "mitre-attack-relationship",
+          "source_id": "G0032-software-1",
+          "source_type": "mitre-attack",
+          "severity": null,
+          "passes_threshold": true,
+          "preview": "Source: MITRE ATT&CK relationships Group/Campaign ATT&CK ID: G0032 Name: Lazarus Group Aliases: Lazarus Group, Labyrinth Chollima, HIDDEN COBRA, Guardians of Pe"
+        }
+      ]
+    },
+    {
+      "id": "zero-day-exploitation",
+      "question": "Belgelenmiş zero-day istismarı örnekleri neler?",
+      "expected_source_types": [
+        "report-pdf",
+        "cisa-kev",
+        "nvd-cve"
+      ],
+      "passed": true,
+      "reason": "tamam",
+      "effective_results": 2,
+      "results": [
+        {
+          "score": 0.6,
+          "source": "google-tag-year-in-review-of-zero-days.pdf",
+          "source_id": "chunk_32",
+          "source_type": "report-pdf",
+          "severity": null,
+          "passes_threshold": true,
+          "preview": "• FIN11 appears to have invested heavily in zero-day  exploitation in the last several years. From late 2020 to  early 2021, the group also exploited multiple z"
+        },
+        {
+          "score": 0.581,
+          "source": "google-tag-year-in-review-of-zero-days.pdf",
+          "source_id": "chunk_0",
+          "source_type": "report-pdf",
+          "severity": null,
+          "passes_threshold": true,
+          "preview": "2024 MarchWe’re All in this Together A Year in Review of Zero-Days Exploited In-the-Wild in 2023 2 2024 MarchThis report presents a combined look at what Google"
+        },
+        {
+          "score": 0.574,
+          "source": "google-tag-year-in-review-of-zero-days.pdf",
+          "source_id": "chunk_37",
+          "source_type": "report-pdf",
+          "severity": null,
+          "passes_threshold": true,
+          "preview": "Force  an attacker to use a zero-day. Organizations should  also ask their vendors about their response processes  when an in-the-wild zero-day is found targeti"
+        },
+        {
+          "score": 0.567,
+          "source": "google-tag-year-in-review-of-zero-days.pdf",
+          "source_id": "chunk_7",
+          "source_type": "report-pdf",
+          "severity": null,
+          "passes_threshold": true,
+          "preview": "Threat group FIN11 exploited three separate zero-day  vulnerabilities and at least four ransomware groups separately exploited  another four zero-days. 6 2024 M"
+        },
+        {
+          "score": 0.563,
+          "source": "google-tag-year-in-review-of-zero-days.pdf",
+          "source_id": "chunk_22",
+          "source_type": "report-pdf",
+          "severity": null,
+          "passes_threshold": true,
+          "preview": "In 2023, Ivanti  and North Grid Corporation had the most zero-days for enterprise technologies with three apiece. Prior to 2023,  only Ivanti had been exploited"
+        }
+      ]
+    },
+    {
+      "id": "phishing-techniques",
+      "question": "Tehdit aktörleri hangi phishing tekniklerini kullanıyor?",
+      "expected_source_types": [
+        "mitre-attack",
+        "report-pdf"
+      ],
+      "passed": true,
+      "reason": "tamam",
+      "effective_results": 2,
+      "results": [
+        {
+          "score": 0.556,
+          "source": "mitre-attack-technique",
+          "source_id": "T1566",
+          "source_type": "mitre-attack",
+          "severity": null,
+          "passes_threshold": true,
+          "preview": "Source: MITRE ATT&CK technique ATT&CK ID: T1566 Name: Phishing Tactics: initial-access Platforms: Identity Provider, Linux, macOS, Office Suite, SaaS, Windows U"
+        },
+        {
+          "score": 0.492,
+          "source": "fbi-cisa-stopransomware-akira-2025.pdf",
+          "source_id": "chunk_39",
+          "source_type": "report-pdf",
+          "severity": null,
+          "passes_threshold": true,
+          "preview": "Exploit Public Facing Application  T1190  Akira threat actors exploit vulnerabilities in internet -facing systems  to gain access to systems. Phishing: Spearphi"
+        },
+        {
+          "score": 0.484,
+          "source": "Lazarus-Threat-Report.pdf",
+          "source_id": "chunk_9",
+          "source_type": "report-pdf",
+          "severity": null,
+          "passes_threshold": true,
+          "preview": "Techniques  will show the method tha t was used to engage in the attack, such as  cross -site scripting (XSS), manipulation through social engineering and phish"
+        },
+        {
+          "score": 0.472,
+          "source": "nsa-fbi-dprk-social-engineering-2023.pdf",
+          "source_id": "chunk_8",
+          "source_type": "report-pdf",
+          "severity": null,
+          "passes_threshold": true,
+          "preview": "DPRK cyber actors emplo y social engineering techniques to  enable much of Pyongyang’s malicious CNE. Among social engineering techniques, Kimsuky actors  use s"
+        },
+        {
+          "score": 0.471,
+          "source": "Lazarus-Threat-Report.pdf",
+          "source_id": "chunk_14",
+          "source_type": "report-pdf",
+          "severity": null,
+          "passes_threshold": true,
+          "preview": "Spear  phishing is specifically targeted at certain users. Lazarus is known to use these tactics as part of initial  access. Supply Chain  Compromise  T1195  Ad"
+        }
+      ]
+    }
+  ]
+}

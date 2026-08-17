@@ -1,13 +1,23 @@
+# Sürümler, ölçümlerin ve testlerin **gerçekten koştuğu** ortamdan alındı
+# (Windows 11, Python 3.14, `pip freeze`, 2026-08-17). Sabitlemenin sebebi
+# tekrar üretilebilirlik: README'deki gecikme ve retrieval sayıları bu sürüm
+# kümesine ait ve `foundry-local-sdk` gibi hızlı gelişen bir paketin sessizce
+# değişmesi ölçümü de davranışı da geçersiz kılabilir.
+#
+# Sürüm yükseltmek istiyorsan tek tek yükselt ve şu ikisini tekrar koştur:
+#     pytest -m "not model"
+#     python scripts/doctor.py
+
 # Çalışma zamanı
-foundry-local-sdk
-fastapi
-uvicorn
-python-multipart
-numpy
-python-dotenv
-requests
-PyPDF2
+foundry-local-sdk==1.2.3   # Windows'ta ikili `foundry-local-core==1.2.3` çeker
+fastapi==0.140.0
+uvicorn==0.49.0
+python-multipart==0.0.32   # FastAPI'nin dosya yükleme (multipart) desteği
+numpy==2.5.0
+python-dotenv==1.2.2
+requests==2.34.2
+PyPDF2==3.0.1              # PyPDF2 artık "deprecated"; pypdf'e geçiş ölçülmedi
 
 # Test (pytest tests)
-pytest
-httpx
+pytest==9.1.1
+httpx==0.28.1              # fastapi.testclient bunu kullanıyor

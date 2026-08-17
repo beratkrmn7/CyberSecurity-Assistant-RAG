@@ -35,7 +35,7 @@ from dotenv import load_dotenv
 
 from scripts.fetch_nvd import normalize_cve
 from src import knowledge_base as kb
-from src.chunking import chunk_pdf
+from src.chunking import PdfExtractionError, chunk_pdf
 from src.http_fetch import log
 from src.knowledge_chunks import attack_chunks, kev_chunks, nvd_chunks
 
@@ -276,6 +276,7 @@ def ingest_pdf_file(conn, embedder, path, max_chunks=0, dry_run=False):
         "duplicates": 0,
         "failed": 0,
         "removed_stale": 0,
+        "unreadable": False,
         "document_seen": False,
         "sha256": digest,
     }
@@ -292,7 +293,18 @@ def ingest_pdf_file(conn, embedder, path, max_chunks=0, dry_run=False):
         )
         return stats
 
-    chunks = chunk_pdf(path)
+    try:
+        chunks = chunk_pdf(path)
+    except PdfExtractionError as e:
+        # Tek bir bozuk dosya bütün kurulumu düşürmemeli: vektörleme 45 dakika
+        # sürüyor ve `data/reports/` klasörüne elle ya da arayüzden dosya
+        # konabiliyor. Atlanan dosya sessizce geçilmiyor — sayılıyor, özette
+        # görünüyor ve çıkış kodunu etkiliyor.
+        log(f"{name}: {e}", sys.stderr)
+        log(f"{name}: okunamadı, ATLANIYOR.", sys.stderr)
+        stats["unreadable"] = True
+        return stats
+
     if max_chunks and len(chunks) > max_chunks:
         log(f"{name}: {len(chunks)} chunk -> ilk {max_chunks} tanesi alınıyor (sınır).")
         chunks = chunks[:max_chunks]
@@ -373,6 +385,7 @@ def _empty_pdf_totals(files=0):
         "duplicates": 0,
         "failed": 0,
         "removed_stale": 0,
+        "unreadable": 0,
         "files": files,
     }
 
@@ -394,6 +407,7 @@ def ingest_pdfs(conn, embedder, reports_dir=REPORTS_DIR, max_chunks=0, dry_run=F
         )
         for key in ("total", "inserted", "duplicates", "failed", "removed_stale"):
             totals[key] += stats[key]
+        totals["unreadable"] += 1 if stats.get("unreadable") else 0
     return totals
 
 
@@ -518,6 +532,9 @@ def print_summary(conn, summary, elapsed):
         if pdfs.get("removed_stale"):
             log(f"{'':<16} yarım kalmış kurulumdan silinen eski satır: "
                 f"{pdfs['removed_stale']}")
+        if pdfs.get("unreadable"):
+            log(f"{'':<16} okunamadığı için atlanan PDF: {pdfs['unreadable']}",
+                sys.stderr)
 
     log(f"\nToplam eklenen: {inserted}, tekrar (atlanan): {duplicates}, "
         f"vektörlenemeyen: {failed}")
@@ -649,9 +666,13 @@ def execute(args):
 
 def main(argv=None):
     summary = execute(build_parser().parse_args(argv))
-    # Vektörlenemeyen chunk varsa bilgi tabanı eksik kuruldu; çıkış kodu bunu
-    # söylemezse betiği çağıran bir iş akışı eksikliği hiç fark etmez.
-    return 1 if summary.get("embedding_failures") else 0
+    # Vektörlenemeyen chunk ya da okunamayan PDF varsa bilgi tabanı eksik
+    # kuruldu; çıkış kodu bunu söylemezse betiği çağıran bir iş akışı eksikliği
+    # hiç fark etmez.
+    incomplete = bool(summary.get("embedding_failures")) or bool(
+        (summary.get("pdfs") or {}).get("unreadable")
+    )
+    return 1 if incomplete else 0
 
 
 if __name__ == "__main__":
