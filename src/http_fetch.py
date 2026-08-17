@@ -43,8 +43,26 @@ class FetchError(RuntimeError):
 
 
 def log(message, stream=None):
-    """İlerleme çıktısı. Tampon boşaltılıyor ki uzun indirmelerde canlı görünsün."""
-    print(message, file=stream or sys.stdout, flush=True)
+    """İlerleme çıktısı. Tampon boşaltılıyor ki uzun indirmelerde canlı görünsün.
+
+    Yazılamayan karakter çıktıyı **düşürmemeli**. Windows konsolu varsayılan
+    olarak cp1254 ile kodluyor ve CTI raporlarından gelen metin özel-kullanım
+    glifleri içeriyor (ör. Wingdings madde imi `\\uf0a7`). Ölçülen vaka:
+    `scripts/eval_knowledge_retrieval.py` ilk sorunun önizlemesini basarken
+    `UnicodeEncodeError` ile çöküyor ve değerlendirme hiç tamamlanmıyordu —
+    yani bir kodlama ayrıntısı ölçümün tamamını engelliyordu.
+
+    Bu yüzden yazılamayan karakterler yerine `?` konur ve satır yine basılır.
+    Kodlanabilir çıktı **hiç değişmez**: yedek yol yalnızca istisna hâlinde
+    çalışır.
+    """
+    out = stream or sys.stdout
+    try:
+        print(message, file=out, flush=True)
+    except UnicodeEncodeError:
+        encoding = getattr(out, "encoding", None) or "utf-8"
+        safe = message.encode(encoding, errors="replace").decode(encoding, errors="replace")
+        print(safe, file=out, flush=True)
 
 
 def _backoff_delay(attempt, base, cap=60.0):
