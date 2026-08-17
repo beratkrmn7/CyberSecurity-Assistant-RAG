@@ -3,12 +3,14 @@
 # Bu iş akışının kapsamı bilinçli olarak dar. Ne yaptığı kadar ne yapmadığı da
 # önemli, çünkü yeşil bir rozet "her şey test edildi" diye okunuyor:
 #
-#   Koşan       : sözdizimi denetimi + `model` işareti olmayan testler (314 test)
-#   Atlanan     : `@pytest.mark.db` testleri (33) — `knowledge_base.db` depoya
-#                 konmuyor (`.gitignore`: `*.db`), üretilmesi NVD/KEV/ATT&CK'ten
-#                 veri çekmeyi gerektirir
-#   Koşmayan    : `@pytest.mark.model` testleri — gerçek Foundry Local modelleri
-#                 (~3.3 GB) indirip yüklerdi
+#   Koşan       : sözdizimi denetimi + `model` işareti olmayan testler (453 test)
+#   Atlanan     : yalnızca `@pytest.mark.db` işaretli testler (9) —
+#                 `knowledge_base.db` depoya konmuyor (`.gitignore`: `*.db`),
+#                 üretilmesi NVD/KEV/ATT&CK'ten veri çekmeyi gerektirir
+#   Koşmayan    : `@pytest.mark.model` testleri (24, hepsi aynı zamanda `db`) —
+#                 gerçek Foundry Local modelleri (~3.2 GB) indirip yüklerdi
+#
+# Sayılar `pytest --collect-only -q` çıktısından; toplam 477 test.
 #
 # Yani CI **modelle ilgili hiçbir şeyi doğrulamıyor**: retrieval kalitesi, cevap
 # üretimi ve gecikme ölçümleri yalnızca yerelde, modeller kuruluyken sınanır:
